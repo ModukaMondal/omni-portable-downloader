@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Moduka Mondal
+# Omni Portable Downloader - Tauri v2 desktop backend
+# Developer by Moduka Mondal
+
+[package]
+name = "omni-portable-downloader"
+version = "2.0.0"
+description = "Omni Portable Downloader - portable media, HTTP and torrent downloader"
+authors = ["Moduka Mondal"]
+license = "MIT"
+repository = "https://github.com/ModukaMondal/omni-portable-downloader"
+edition = "2021"
+rust-version = "1.75"
+
+[[bin]]
+name = "omni-portable-downloader"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# Embeds the compiled frontend (../dist) into the binary instead of loading
+# devUrl from localhost:1420. Release builds MUST pass --features custom-protocol;
+# the build scripts already do. Without it a standalone exe shows
+# "localhost refused to connect" (ERR_CONNECTION_REFUSED).
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["devtools"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-notification = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+thiserror = "1"
+parking_lot = "0.12"
+once_cell = "1"
+
+# HTTP downloader
+reqwest = { version = "0.12", features = ["stream", "blocking", "rustls-tls"], default-features = false }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+
+# Config & paths
+dirs = "5"
+
+# Windows-only: used by sidecar.rs suspend_system() to call SetSuspendState.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

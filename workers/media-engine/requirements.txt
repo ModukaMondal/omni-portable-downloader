@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Moduka Mondal
+# Developer by Moduka Mondal
+#
+# Python dependencies for the bundled media_worker sidecar.
+# Pinned to known-good majors for reproducible PyInstaller builds.
+
+yt-dlp>=2024.10.7
+mutagen>=1.47.0
+pyinstaller>=6.10.0
