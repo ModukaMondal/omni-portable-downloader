@@ -168,12 +168,27 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// Returning `Err` makes sidecar.rs turn the result into a visible error
 /// with the path logged to data/logs/media_errors.log instead of letting a
 /// job hang or claim completion for a file that is not on disk.
+/// Test-only default-root wrapper; production callers use
+/// [`resolve_media_output_in`] with the configurable download directory.
+#[cfg(test)]
 pub fn resolve_media_output(root: &Path, reported: &str) -> Result<PathBuf, String> {
+    let downloads = normalize_path(&root.join("data").join("downloads"));
+    resolve_media_output_in(root, &downloads, reported)
+}
+
+/// Configurable-destination variant: media jobs honour `download_directory`
+/// (including an absolute external drive/mount), so containment is checked
+/// against the resolved download root rather than always data/downloads.
+pub fn resolve_media_output_in(
+    root: &Path,
+    downloads_root: &Path,
+    reported: &str,
+) -> Result<PathBuf, String> {
     let raw = reported.trim();
     if raw.is_empty() {
         return Err("media worker reported an empty output path".into());
     }
-    let downloads = normalize_path(&root.join("data").join("downloads"));
+    let downloads = normalize_path(downloads_root);
     let candidate = Path::new(raw);
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -188,7 +203,8 @@ pub fn resolve_media_output(root: &Path, reported: &str) -> Result<PathBuf, Stri
     let inside = normalized.starts_with(&downloads) && normalized != downloads;
     if !inside {
         return Err(format!(
-            "media output path is outside data/downloads: {}",
+            "media output path is outside data/downloads (configured download dir {}): {}",
+            downloads.display(),
             normalized.display()
         ));
     }
@@ -389,5 +405,26 @@ mod tests {
         // empty report
         assert!(resolve_media_output(&root, "   ").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_media_output_in_accepts_external_download_root() {
+        let root = temp_root("customroot");
+        let external = std::env::temp_dir().join(format!("omni-router-extdrive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&external);
+        std::fs::create_dir_all(&external).unwrap();
+        let file = external.join("movie.mp4");
+        std::fs::write(&file, b"bytes").unwrap();
+        let got = resolve_media_output_in(&root, &external, file.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(got, normalize_path(&file));
+        // A file inside the default data/downloads is now outside the custom root.
+        let default_file = root.join("data").join("downloads").join("old.mp4");
+        std::fs::create_dir_all(default_file.parent().unwrap()).unwrap();
+        std::fs::write(&default_file, b"bytes").unwrap();
+        assert!(resolve_media_output_in(&root, &external, default_file.to_string_lossy().as_ref())
+            .unwrap_err()
+            .contains("outside data/downloads"));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&external);
     }
 }

@@ -75,7 +75,7 @@ fi
 echo "[1/6] Cleaning and scaffolding output folder"
 rm -rf "$ROOT/dist"
 mkdir -p "$OUT" "$BIN"
-for d in downloads torrents logs tmp webview; do
+for d in downloads torrents logs tmp webview journal quarantine profiles locales manifests diagnostics tmp/omni-staging; do
     mkdir -p "$OUT/data/$d"
 done
 
@@ -122,6 +122,24 @@ fi
 if [[ ! -x "$BIN/ffprobe" ]]; then
     echo "ERROR: ffprobe is required - the worker verifies every download has an audio track." >&2
     echo "Place an executable ffprobe in $BIN/ (or $FF_SRC/) or install it on PATH, then re-run." >&2
+    exit 1
+fi
+
+# --- 3b. Bundle torrent backends (rqbit / aria2c) into bin/ ---------------
+# Runtime lookup checks <portable root>/bin first, then PATH. rqbit 9.1.0 is
+# shipped in resources/bin and is REQUIRED: a build without a backend fails
+# here instead of producing a dist where every magnet/.torrent job reports
+# NO_TORRENT_BACKEND.
+if [[ -x "$FF_SRC/rqbit" ]]; then cp "$FF_SRC/rqbit" "$BIN/rqbit"; chmod +x "$BIN/rqbit"; fi
+if [[ -x "$FF_SRC/aria2c" ]]; then cp "$FF_SRC/aria2c" "$BIN/aria2c"; chmod +x "$BIN/aria2c"; fi
+if [[ -f "$FF_SRC/RQbit-LICENSE.txt" ]]; then cp "$FF_SRC/RQbit-LICENSE.txt" "$BIN/RQbit-LICENSE.txt"; fi
+if [[ ! -x "$BIN/rqbit" ]] && command -v rqbit >/dev/null 2>&1; then cp "$(command -v rqbit)" "$BIN/rqbit"; chmod +x "$BIN/rqbit"; fi
+if [[ ! -x "$BIN/aria2c" ]] && command -v aria2c >/dev/null 2>&1; then cp "$(command -v aria2c)" "$BIN/aria2c"; chmod +x "$BIN/aria2c"; fi
+if [[ -x "$BIN/rqbit" ]]; then echo "Bundled rqbit -> $BIN/rqbit"; fi
+if [[ -x "$BIN/aria2c" ]]; then echo "Bundled aria2c -> $BIN/aria2c"; fi
+if [[ ! -x "$BIN/rqbit" && ! -x "$BIN/aria2c" ]]; then
+    echo "ERROR: no torrent backend bundled - rqbit from $FF_SRC/ is required." >&2
+    echo "Restore resources/bin/rqbit in the source tree and re-run." >&2
     exit 1
 fi
 

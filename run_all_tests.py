@@ -413,7 +413,7 @@ def test_rust_unit_tests() -> Tuple[bool, str]:
     if shutil_which("cargo") is None:
         return True, "cargo not installed in this env; skipping rust tests (degraded pass)"
     r = subprocess.run(
-        ["cargo", "test", "--release"],
+        ["cargo", "test", "--release", "--features", "custom-protocol"],
         cwd=str(cargo_dir), capture_output=True, text=True,
     )
     if r.returncode != 0:
@@ -2037,6 +2037,247 @@ def test_regression_unit_inventory() -> Tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
+# 4b. Upgrade regression checks (2.0.0 feature / reliability pass)
+# ---------------------------------------------------------------------------
+
+def test_upgrade_backend_modules() -> Tuple[bool, str]:
+    src = ROOT / "apps/desktop-ui/src-tauri/src"
+    required_modules = [
+        "paths.rs", "journal.rs", "governor.rs", "reveal.rs", "integrity.rs",
+        "diagnostics.rs", "locale.rs", "power.rs", "profiles.rs",
+    ]
+    missing = [m for m in required_modules if not (src / m).is_file()]
+    if missing:
+        return False, "missing backend modules: " + ", ".join(missing)
+    bad = []
+    for m in required_modules:
+        txt = (src / m).read_text(encoding="utf-8", errors="replace")
+        for token in (COPYRIGHT_LINE, DEVELOPER_LINE):
+            if token not in txt:
+                bad.append(f"{m}: missing {token!r}")
+    if bad:
+        return False, "; ".join(bad)
+    return True, f"{len(required_modules)} upgrade backend modules present with attribution"
+
+
+def test_upgrade_config_fields() -> Tuple[bool, str]:
+    cfg_rs = (ROOT / "apps/desktop-ui/src-tauri/src/config.rs").read_text(encoding="utf-8", errors="replace")
+    for token in ("pub locale: String", "pub active_profile: String", "pub duplicate_warning: bool",
+                  "pub retry_max_attempts: u32", "pub post_download_verify: bool",
+                  "pub default_priority: String", "pub action: String",
+                  "pub require_all_verified: bool", "omni-staging", "apply_config_patch"):
+        if token not in cfg_rs:
+            return False, f"config.rs missing {token!r}"
+    cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
+    for key, val in (("locale", "en"), ("duplicate_warning", True),
+                     ("retry_max_attempts", 4), ("post_download_verify", True)):
+        if cfg.get(key) != val:
+            return False, f"config.example.json {key} != {val!r}"
+    if cfg.get("engine", {}).get("default_priority") != "normal":
+        return False, "config.example.json engine.default_priority != normal"
+    sl = cfg.get("sleep_module", {})
+    if sl.get("action") != "sleep" or sl.get("require_all_verified") is not True:
+        return False, "config.example.json sleep_module action/require_all_verified defaults missing"
+    return True, "config fields + config.example.json upgraded defaults present"
+
+
+def test_upgrade_torrent_bundling_and_normalization() -> Tuple[bool, str]:
+    tr = (ROOT / "apps/desktop-ui/src-tauri/src/torrent.rs").read_text(encoding="utf-8", errors="replace")
+    for token in ("fn find_torrent_backend", "fn normalize_torrent_source", "fn ipc_torrent_status",
+                  "struct TorrentBackendStatus", "output_path", "rqbit_available", "aria2c_available",
+                  "active_count", "paused_count", "dht_enabled", "output_path",
+                  "fn build_backend_command", "--exit-on-finish", "--disable-http-api",
+                  "--disable-dht-persistence", "live_magnet_download_uses_bundled_rqbit",
+                  "normalizes_magnet_drops_truncated_trackers_and_keeps_v2_hashes",
+                  "rejects_magnet_without_valid_xt", "resolves_torrent_output_prefers_dn_hint"):
+        if token not in tr:
+            return False, f"torrent.rs missing {token!r}"
+    integ = (ROOT / "apps/desktop-ui/src-tauri/src/integrity.rs").read_text(encoding="utf-8", errors="replace")
+    for token in ("struct MagnetInfo", "fn ipc_verify_magnet", "fn ipc_verify_file", "fn ipc_ffmpeg_preset"):
+        if token not in integ:
+            return False, f"integrity.rs missing {token!r}"
+    data_tokens = ("omni-staging", "quarantine", "journal", "profiles", "locales",
+                   "manifests", "diagnostics")
+    for rel in ("build_windows.bat", "scripts/build_windows.bat"):
+        txt = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        for token in ("rqbit.exe", "aria2c.exe") + data_tokens:
+            if token not in txt:
+                return False, f"{rel} missing {token!r}"
+    for rel in ("build_linux.sh", "scripts/build_linux.sh"):
+        txt = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        for token in ("rqbit", "aria2c") + data_tokens:
+            if token not in txt:
+                return False, f"{rel} missing {token!r}"
+    ps1 = (ROOT / "scripts/build-portable.ps1").read_text(encoding="utf-8", errors="replace")
+    for token in ("rqbit.exe", "aria2c.exe") + data_tokens:
+        if token not in ps1:
+            return False, f"scripts/build-portable.ps1 missing {token!r}"
+    return True, "torrent bundling/resolution + extended data tree wired across all build scripts"
+
+
+def test_bundled_torrent_backend_binaries() -> Tuple[bool, str]:
+    """The release ships a real torrent engine: bundled rqbit 9.1.0 binaries
+    for Windows (PE) and Linux (ELF) live in resources/bin, build scripts copy
+    them into the portable bin/ folder, and the build fails if none is bundled."""
+    res = ROOT / "apps/desktop-ui/src-tauri/resources/bin"
+    win = res / "rqbit.exe"
+    lin = res / "rqbit"
+    lic = res / "RQbit-LICENSE.txt"
+    bad = []
+    if not win.is_file():
+        bad.append("resources/bin/rqbit.exe missing")
+    else:
+        head = win.read_bytes()[:2]
+        if head != b"MZ" or win.stat().st_size < 5_000_000:
+            bad.append(f"rqbit.exe is not a valid PE binary (size {win.stat().st_size})")
+    if not lin.is_file():
+        bad.append("resources/bin/rqbit missing")
+    else:
+        head = lin.read_bytes()[:4]
+        if head != b"\x7fELF" or lin.stat().st_size < 10_000_000:
+            bad.append(f"rqbit (linux) is not a valid ELF binary (size {lin.stat().st_size})")
+    if not lic.is_file() or "Apache License" not in lic.read_text(encoding="utf-8", errors="replace"):
+        bad.append("RQbit-LICENSE.txt missing or lacks Apache License attribution")
+    for rel in ("build_windows.bat", "scripts/build_windows.bat"):
+        txt = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        if "no torrent backend bundled" not in txt or "goto :fail" not in txt.split("no torrent backend bundled", 1)[1][:200]:
+            bad.append(f"{rel} does not fail the build when no torrent backend is bundled")
+    for rel in ("build_linux.sh", "scripts/build_linux.sh"):
+        txt = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        if "no torrent backend bundled" not in txt or "exit 1" not in txt.split("no torrent backend bundled", 1)[1][:200]:
+            bad.append(f"{rel} does not fail the build when no torrent backend is bundled")
+    ps1 = (ROOT / "scripts/build-portable.ps1").read_text(encoding="utf-8", errors="replace")
+    if "no torrent backend bundled" not in ps1 or 'throw "no torrent backend bundled' not in ps1:
+        bad.append("scripts/build-portable.ps1 does not throw when no torrent backend is bundled")
+    if bad:
+        return False, "; ".join(bad)
+    return True, "bundled rqbit 9.1.0 PE+ELF verified in resources/bin; build scripts hard-fail without a backend"
+
+
+def test_upgrade_ipc_and_engine_wiring() -> Tuple[bool, str]:
+    main_rs = (ROOT / "apps/desktop-ui/src-tauri/src/main.rs").read_text(encoding="utf-8", errors="replace")
+    handlers = [
+        "ipc_journal_list", "ipc_journal_get", "ipc_journal_clear",
+        "ipc_paths_info", "ipc_pick_folder", "ipc_reset_download_dir",
+        "ipc_reveal_path", "ipc_engine_status", "ipc_verify_file",
+        "ipc_ffmpeg_preset", "ipc_verify_magnet", "ipc_diagnostics_snapshot",
+        "ipc_export_support_log", "ipc_cleanup_temp", "ipc_locale_get",
+        "ipc_locale_set", "ipc_locale_list", "ipc_profiles_list",
+        "ipc_profile_apply", "ipc_profile_import", "ipc_profile_export",
+        "ipc_find_duplicate", "ipc_http_probe_link", "ipc_http_update_link",
+        "ipc_http_set_options", "ipc_media_update_link", "ipc_sleep_module_on_event",
+        "ipc_torrent_status",
+    ]
+    missing = [h for h in handlers if h not in main_rs]
+    if missing:
+        return False, "main.rs missing IPC registrations: " + ", ".join(missing)
+    sidecar_rs = (ROOT / "apps/desktop-ui/src-tauri/src/sidecar.rs").read_text(encoding="utf-8", errors="replace")
+    for token in ("speed_limit_kbps", "request_from_media_journal", "VERIFY_GATE"):
+        if token not in sidecar_rs:
+            return False, f"sidecar.rs missing {token!r}"
+    worker = (ROOT / "workers/media-engine/media_worker.py").read_text(encoding="utf-8", errors="replace")
+    for token in ("speed_limit_kbps", 'ydl_opts["ratelimit"]'):
+        if token not in worker:
+            return False, f"media_worker.py missing {token!r}"
+    http_rs = (ROOT / "apps/desktop-ui/src-tauri/src/http_dl.rs").read_text(encoding="utf-8", errors="replace")
+    for token in ("probe_new_link", "struct LinkProbe", "backoff_delay_ms",
+                  "EXPIRED_LINK", "RATE_LIMITED", "SERVER_ERROR",
+                  "CHECKSUM_MISMATCH", "LINK_MISMATCH", "PAUSED: paused by user"):
+        if token not in http_rs:
+            return False, f"http_dl.rs missing {token!r}"
+    return True, "all upgrade IPC handlers registered + engine/speed-limit/rebind wiring present"
+
+
+def test_upgrade_frontend_schemas_and_docs() -> Tuple[bool, str]:
+    ui = ROOT / "apps/desktop-ui/src"
+    for comp in ("HistoryPanel.vue", "UpdateLinkModal.vue", "DiagnosticsPanel.vue"):
+        if not (ui / "components" / comp).is_file():
+            return False, f"missing component {comp}"
+    q = (ui / "stores/queue.ts").read_text(encoding="utf-8", errors="replace")
+    for token in ("ipc_find_duplicate", "ipc_journal_list", "openFolder", "copyPath",
+                  "openUpdateLink", "applyUpdateLink", "loadLocale"):
+        if token not in q:
+            return False, f"queue.ts missing {token!r}"
+    if "ipc_copy_to_clipboard" in q:
+        return False, "queue.ts references non-existent ipc_copy_to_clipboard"
+    e = (ui / "utils/errors.ts").read_text(encoding="utf-8", errors="replace")
+    for token in ("EXPIRED_LINK", "LINK_MISMATCH", "RATE_LIMITED", "SERVER_ERROR",
+                  "PAUSED", "VERIFY_FAILED", "INVALID_TORRENT", "RANGE_MISMATCH"):
+        if token not in e:
+            return False, f"errors.ts missing {token!r}"
+    schema_dir = ROOT / "schemas"
+    schema_props = {
+        "task-journal.schema.json": ("journal_version", "job_id", "kind", "state", "output_path"),
+        "config-paths.schema.json": ("portable_root", "configured", "resolved", "default_dir", "staging_hint"),
+        "link-rebind.schema.json": ("previous_total_bytes", "size_match", "can_resume", "reason"),
+    }
+    for name, props in schema_props.items():
+        p = schema_dir / name
+        if not p.is_file():
+            return False, f"missing schema {name}"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if doc.get("$schema") is None or doc.get("type") != "object":
+            return False, f"{name} is not a JSON Schema object"
+        for prop in props:
+            if prop not in doc.get("properties", {}):
+                return False, f"{name} missing property {prop!r}"
+    for doc_name, tokens in {
+        "BUGFIX_REPORT.md": ("Torrent", "Journal", "Update Download Link", "Linux"),
+        "E2E_TEST_MATRIX.md": ("Windows", "Linux", "Not executed on host"),
+    }.items():
+        p = ROOT / doc_name
+        if not p.is_file():
+            return False, f"missing doc {doc_name}"
+        t = p.read_text(encoding="utf-8", errors="replace")
+        for token in tokens:
+            if token not in t:
+                return False, f"{doc_name} missing {token!r}"
+        if COPYRIGHT_LINE not in t or DEVELOPER_LINE not in t:
+            return False, f"{doc_name} missing attribution"
+    return True, "upgrade components, error codes, schemas and reports present"
+
+
+def test_release_polish_idle_sidebar_and_scroll() -> Tuple[bool, str]:
+    """Release polish: idle TORRENTS sidebar has no always-on backend pills or
+    NO_TORRENT_BACKEND error card (diagnostics moved to Diagnostics panel and
+    only surface in the sidebar after a torrent attempt); URL bar SHA-256 field
+    is collapsed behind a toggle; sidebar scroll/min-height rules prevent
+    clipped bottom controls."""
+    ui = ROOT / "apps/desktop-ui/src"
+    tp = (ui / "components/TorrentPanel.vue").read_text(encoding="utf-8", errors="replace")
+    diag = (ui / "components/DiagnosticsPanel.vue").read_text(encoding="utf-8", errors="replace")
+    bar = (ui / "components/UrlBar.vue").read_text(encoding="utf-8", errors="replace")
+    styles = (ui / "styles.css").read_text(encoding="utf-8", errors="replace")
+    bad = []
+    for token in ("backend: {{", "rqbit {{", "aria2c {{", "DHT {{", "active {{", "torrent-status"):
+        if token in tp:
+            bad.append(f"TorrentPanel.vue still renders idle status pill {token!r}")
+    for token in ("torrentAttempted", "showBackendDiagnostic", "torrent-hint", "empty-inline"):
+        if token not in tp:
+            bad.append(f"TorrentPanel.vue missing {token!r}")
+    for token in ("status.bundled_dir", "status.backend_path", "Open bin folder", "torrent-nodiag"):
+        if token in tp:
+            bad.append(f"TorrentPanel.vue leaks diagnostics into sidebar {token!r}")
+    for token in ("ipc_torrent_status", "torrentStatus", "bundled_dir", "rqbit_available",
+                  "aria2c_available", "Open bin folder", "Search path"):
+        if token not in diag:
+            bad.append(f"DiagnosticsPanel.vue missing {token!r}")
+    for token in ("showSha", "sha-toggle", 'v-if="showSha || hashError"', "takeSha"):
+        if token not in bar:
+            bad.append(f"UrlBar.vue missing {token!r}")
+    if 'class="urlbar-extra"' in bar and 'v-if="showSha || hashError"' not in bar:
+        bad.append("UrlBar.vue renders Expected SHA-256 row unconditionally")
+    for token in ("grid-template-rows: 58px minmax(0, 1fr) 32px", ".main > * { min-height: 0; }",
+                  "scrollbar-gutter: stable", "overscroll-behavior: contain",
+                  "padding-bottom: 18px", "@media (max-height: 760px)", ".urlbar .sha-toggle"):
+        if token not in styles:
+            bad.append(f"styles.css missing {token!r}")
+    if bad:
+        return False, "; ".join(bad)
+    return True, "idle sidebar clean, torrent diagnostics in Diagnostics, SHA-256 collapsed, sidebar scroll + compact rules present"
+
+
+# ---------------------------------------------------------------------------
 # 5. Summary + exit
 # ---------------------------------------------------------------------------
 
@@ -2099,6 +2340,15 @@ def main() -> int:
     run_test("worker_pause_and_ogg_codec",           test_worker_pause_and_ogg_codec)
     run_test("regression_unit_inventory",            test_regression_unit_inventory)
     run_test("av_packaging_hardening",               test_av_packaging_hardening)
+
+    print("\n-- 5. Upgrade regression checks --")
+    run_test("upgrade_backend_modules",              test_upgrade_backend_modules)
+    run_test("upgrade_config_fields",                test_upgrade_config_fields)
+    run_test("upgrade_torrent_bundling_normalization", test_upgrade_torrent_bundling_and_normalization)
+    run_test("bundled_torrent_backend_binaries",     test_bundled_torrent_backend_binaries)
+    run_test("upgrade_ipc_engine_wiring",            test_upgrade_ipc_and_engine_wiring)
+    run_test("upgrade_frontend_schemas_docs",        test_upgrade_frontend_schemas_and_docs)
+    run_test("release_polish_idle_sidebar_scroll",   test_release_polish_idle_sidebar_and_scroll)
 
     # 5. Summary
     print()

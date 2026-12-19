@@ -3,6 +3,11 @@
   "filename_template": "{title} [{quality}].{ext}",
   "clipboard_watcher": true,
   "default_mode": "video",
+  "locale": "en",
+  "active_profile": "custom",
+  "duplicate_warning": true,
+  "retry_max_attempts": 4,
+  "post_download_verify": true,
   "video": {
     "container": "mp4",
     "resolution": "1080",
@@ -19,12 +24,15 @@
     "max_concurrent_jobs": 3,
     "http_chunks_per_file": 8,
     "speed_limit_kbps": 0,
-    "torrent_enable_dht": true
+    "torrent_enable_dht": true,
+    "default_priority": "normal"
   },
   "sleep_module": {
     "enabled": false,
     "countdown_seconds": 45,
     "trigger": "on_queue_idle",
-    "cancel_on_failure": true
+    "cancel_on_failure": true,
+    "action": "sleep",
+    "require_all_verified": true
   }
 }

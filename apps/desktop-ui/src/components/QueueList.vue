@@ -1,6 +1,24 @@
 <script setup lang="ts">
-import { useQueueStore } from "../stores/queue";
+import { onMounted, onUnmounted, ref } from "vue";
+import { useQueueStore, type QueueItem } from "../stores/queue";
+
 const store = useQueueStore();
+const now = ref(Date.now());
+let tick: number | null = null;
+const revealMsg = ref<Record<string, string>>({});
+const copied = ref<Record<string, boolean>>({});
+
+onMounted(() => {
+  tick = window.setInterval(() => {
+    now.value = Date.now();
+  }, 500);
+});
+onUnmounted(() => {
+  if (tick !== null) {
+    window.clearInterval(tick);
+    tick = null;
+  }
+});
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0 B";
@@ -19,6 +37,39 @@ function pct(p: number): number {
 }
 function stateLabel(s: string): string {
   return s.replace(/_/g, " ");
+}
+function retrySeconds(item: QueueItem): number {
+  if (item.state !== "retrying" || !item.retryAt) return 0;
+  return Math.max(0, Math.ceil((item.retryAt - now.value) / 1000));
+}
+function canUpdateLink(item: QueueItem): boolean {
+  const code = item.errorCode || "";
+  return ["EXPIRED_LINK", "LINK_MISMATCH", "RANGE_MISMATCH"].includes(code);
+}
+function onPriority(item: QueueItem, e: Event) {
+  const value = (e.target as HTMLSelectElement).value as "high" | "normal" | "low";
+  void store.setItemOptions(item.id, { priority: value });
+}
+function onSpeed(item: QueueItem, e: Event) {
+  const raw = Number((e.target as HTMLInputElement).value);
+  const value = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
+  void store.setItemOptions(item.id, { speedLimitKbps: value });
+}
+async function openFolder(item: QueueItem) {
+  const res: any = await store.openFolder(item.outPath ?? "");
+  revealMsg.value = {
+    ...revealMsg.value,
+    [item.id]: res?.ok ? "" : (res?.message || "Could not open the output folder."),
+  };
+}
+async function copyPath(item: QueueItem) {
+  const ok = await store.copyPath(item.outPath ?? "");
+  copied.value = { ...copied.value, [item.id]: ok };
+  if (ok) {
+    window.setTimeout(() => {
+      copied.value = { ...copied.value, [item.id]: false };
+    }, 1600);
+  }
 }
 </script>
 
@@ -59,6 +110,35 @@ function stateLabel(s: string): string {
       <div class="bar">
         <div :style="{ width: pct(item.progress).toFixed(1) + '%' }"></div>
       </div>
+
+      <div class="item-controls">
+        <label class="mini-label">Priority</label>
+        <select
+          class="mini-select"
+          :value="item.priority ?? 'normal'"
+          title="Scheduler priority lane"
+          @change="onPriority(item, $event)"
+        >
+          <option value="high">High</option>
+          <option value="normal">Normal</option>
+          <option value="low">Low</option>
+        </select>
+        <label class="mini-label">Limit KB/s</label>
+        <input
+          class="mini-input"
+          type="number"
+          min="0"
+          step="64"
+          placeholder="0"
+          :value="item.speedLimitKbps ?? ''"
+          title="Per-task speed limit (0 or empty = unlimited)"
+          @change="onSpeed(item, $event)"
+        />
+        <span v-if="item.state === 'retrying'" class="retry-chip">
+          Retry #{{ item.attempt ?? 0 }} in {{ retrySeconds(item) }}s
+        </span>
+      </div>
+
       <div
         v-if="item.message"
         class="item-msg"
@@ -67,11 +147,26 @@ function stateLabel(s: string): string {
         <span v-if="item.errorCode" class="error-code">{{ item.errorCode }}</span>
         {{ item.message }}
       </div>
+      <div v-if="item.quarantinedPath" class="item-msg error-text">
+        Quarantined corrupt artifact: <span class="mono">{{ item.quarantinedPath }}</span>
+      </div>
+      <div v-if="item.outPath && item.state === 'completed'" class="out-path" :title="item.outPath">
+        <span class="out-label">Saved:</span> <span class="mono">{{ item.outPath }}</span>
+        <span v-if="item.verified" class="verified-chip" :title="item.sha256 || ''">SHA-256 verified</span>
+      </div>
+      <div v-if="revealMsg[item.id]" class="item-msg error-text">{{ revealMsg[item.id] }}</div>
+
       <div class="actions">
-        <button v-if="item.state === 'running'" title="Pause job" @click="store.pause(item.id)">Pause</button>
+        <button
+          v-if="['running', 'retrying', 'queued'].includes(item.state)"
+          title="Pause job"
+          @click="store.pause(item.id)"
+        >
+          Pause
+        </button>
         <button v-if="item.state === 'paused'" title="Resume job" @click="store.resume(item.id)">Resume</button>
         <button
-          v-if="['running', 'paused'].includes(item.state)"
+          v-if="['running', 'paused', 'retrying', 'queued'].includes(item.state)"
           title="Cancel job"
           @click="store.cancel(item.id)"
         >
@@ -79,10 +174,32 @@ function stateLabel(s: string): string {
         </button>
         <button
           v-if="['error', 'cancelled'].includes(item.state)"
-          title="Retry with the same options"
+          title="Retry - resumes from the journal when a partial download exists"
           @click="store.retry(item.id)"
         >
           Retry
+        </button>
+        <button
+          v-if="canUpdateLink(item)"
+          class="accent"
+          title="Point this job at a fresh download URL"
+          @click="store.openUpdateLink(item.id)"
+        >
+          Update Link
+        </button>
+        <button
+          v-if="item.state === 'completed' && item.outPath"
+          title="Open the folder containing the finished file"
+          @click="openFolder(item)"
+        >
+          Open Folder
+        </button>
+        <button
+          v-if="item.state === 'completed' && item.outPath"
+          title="Copy the output path"
+          @click="copyPath(item)"
+        >
+          {{ copied[item.id] ? "Copied" : "Copy Path" }}
         </button>
         <button class="danger" title="Remove from queue" @click="store.remove(item.id)">Remove</button>
       </div>

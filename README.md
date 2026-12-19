@@ -64,8 +64,19 @@ Paste any of these into the URL bar and Omni figures out what to do:
   `.msi`, `.dmg`, `.deb`, `.rpm`, `.appimage`, `.apk`, `.pdf`, `.bin`, etc.
   Multi-chunk range requests with resumable `.part` segments and SHA-256
   verification of the final joined file.
-- **`.torrent` files and `magnet:?` links** - handled by `librqbit` directly
-  inside the Rust backend. Downloads always land in `./data/torrents/`.
+- **`.torrent` files and `magnet:?` links** - ships a verified **rqbit v9.1.0**
+  torrent engine for Windows (`resources/bin/rqbit.exe`) and Linux
+  (`resources/bin/rqbit`, amd64), with its Apache-2.0 license in
+  `resources/bin/RQbit-LICENSE.txt`; build scripts copy it into `bin/` and
+  fail if no backend is bundled. Runtime resolves `bin/rqbit(.exe)` or
+  `bin/aria2c(.exe)` first, then `PATH`; the built app logs
+  `[torrent] backend = rqbit (...)` at startup. BitTorrent v1, v2 (`btmh`)
+  and hybrid magnets are accepted; malformed/truncated `tr=` trackers are
+  dropped without failing the job. DHT/PEX/trackers follow
+  `engine.torrent_enable_dht`. The TORRENTS panel keeps the idle sidebar clean
+  (subtle empty hint only); raw backend/bin diagnostics live in the
+  Diagnostics panel's Torrent backend section, and job cards show the resolved
+  output path with Open Folder / Copy Path.
 
 ### Video quality & format control (every supported site / stream)
 
@@ -88,22 +99,51 @@ Paste any of these into the URL bar and Omni figures out what to do:
 - **Audio formats:** `MP3`, `WAV`, `FLAC`, `M4A` / `AAC`, `OGG` / `OPUS`
   with metadata / cover art embedded when available.
 
-### Queue & reliability controls
+### Queue, recovery & reliability controls
 
-- Real-time progress, speed (B/s), ETA, percent.
-- Pause / resume / retry per item.
-- Concurrency cap (`engine.max_concurrent_jobs`).
-- Duplicate / invalid input handling.
-- File hash & header inspection (Inspector panel).
-- `verify-portability` check that walks the portable tree and reports any
-  stray path or tracked child process.
+- Real-time progress, speed (B/s), ETA, percent, per-task priority lane
+  (`high` / `normal` / `low`) and per-task speed limit (`KB/s`, 0 = unlimited).
+- Global scheduler with concurrency cap (`engine.max_concurrent_jobs`),
+  priority ordering, global/task token-bucket throttle, exponential retry
+  backoff (`engine` retries, `retry_max_attempts`).
+- **Reboot-safe journals** in `data/journal/<job_id>.json` (atomic write):
+  Pause/Resume/Retry/Update Download Link survive an app restart or power cut.
+- **Retry with backoff** for transient HTTP failures; HTTP 401/403/404/410 are
+  classified as `EXPIRED_LINK` and offer **Update Link** (probe size,
+  ETag/Last-Modified, range support; explicit fresh vs overwrite confirmation
+  on mismatch). The same Update Link flow re-runs media jobs with every
+  format/quality option preserved and validates replacement magnets.
+- **Completed & history cards** record the final `output_path`, with
+  **Open Folder** (Explorer `explorer.exe /select`, Linux DBus/XDG reveal and
+  custom-desktop parent fallback), **Copy Path**, and a History panel.
+- **Post-download SHA-256 verification**: corrupt artifacts move to
+  `data/quarantine/` and never stay in downloads; optional expected SHA-256
+  (from the URL bar) is verified for HTTP, media and magnets.
+- Duplicate URL / expected-hash warnings against the journal before queueing.
+- **Settings folder picker**: native Browse button (`ipc_pick_folder`),
+  **Reset to Portable Default** (`./data/downloads`), relative paths, and
+  external drives / mount points (e.g. `D:\Media`, `/mnt/storage/Videos`)
+  with same-mount staging for atomic rename and cross-mount copy+fsync.
+- **Engine upgrade tools**: FFmpeg one-click presets (remux MP4/MKV, extract
+  MP3/WAV/FLAC/AAC, strip metadata, subtitles -> SRT), JSON/YAML config
+  profiles (Low-Data / Max-Quality / Seeding, import/export), diagnostics panel
+  with live process tree and redacted support-log export, sandboxed temp
+  cleanup, and a locale cache engine (`data/locales/`).
+- File hash & header inspection (Inspector panel), and `verify-portability`
+  that walks the portable tree and reports any stray path or live child PID.
+- JSON schemas for journals, config paths and link rebinding live in
+  [`schemas/`](./schemas); see [`BUGFIX_REPORT.md`](./BUGFIX_REPORT.md) and
+  [`E2E_TEST_MATRIX.md`](./E2E_TEST_MATRIX.md).
 
 ### Sleep module
 
-A purely optional, opt-in convenience: arm a 45-second countdown that will
-flush `config.json` and `queue.json` atomically and then suspend the OS once
-the queue is idle. Disabled by default, cancellable at any time, stays awake
-on failure, and never force power-off.
+A purely optional, opt-in convenience: arm a cancellable countdown (45 s
+default) that flushes `config.json`, `queue.json` and journals atomically and
+then performs **sleep**, **hibernate** or **shutdown** (Windows, Linux and
+macOS paths in `power.rs`). Triggers: `after_complete`, `on_queue_idle`, or
+`manual`. A verified-gate refuses the power action while any completed job
+failed post-download verification. Disabled by default, cancellable at any
+time, stays awake on failure, and never force power-off.
 
 ---
 
@@ -122,7 +162,7 @@ on failure, and never force power-off.
 |  config.rs - portable config.json (atomic)    |
 |  router.rs - URL classifier                   |
 |  http_dl.rs- multi-chunk HTTP + SHA-256       |
-|  torrent.rs- librqbit wrapper                 |
+|  torrent.rs- rqbit / aria2c wrapper           |
 |  sidecar.rs- media_worker + ffmpeg supervisor |
 +-----+---------------------+-------------------+
       | stdin/stdout JSON    | spawn
@@ -271,7 +311,12 @@ Key fields:
 
 | Field                              | Default                | Notes                                          |
 |------------------------------------|------------------------|------------------------------------------------|
-| `download_directory`               | `./data/downloads`     | Relative to the executable.                    |
+| `download_directory`               | `./data/downloads`     | Relative to executable, or absolute drive/mount path (`D:\Media`, `/mnt/storage/Videos`). |
+| `locale`                           | `en`                   | Locale cache code (`data/locales/<code>.json`). |
+| `active_profile`                   | `custom`               | Last applied profile name.                     |
+| `duplicate_warning`                | `true`                 | Warn on duplicate URL / SHA-256 before queueing. |
+| `retry_max_attempts`               | `4`                    | Transient HTTP retry attempts (1-10).          |
+| `post_download_verify`             | `true`                 | SHA-256 verify every download; quarantine corrupt outputs. |
 | `filename_template`                | `{title} [{quality}].{ext}` | Template for output filenames.            |
 | `clipboard_watcher`                | `true`                 | Auto-paste-and-go supported URLs.             |
 | `default_mode`                     | `video`                | `video` or `audio`.                            |
@@ -287,10 +332,13 @@ Key fields:
 | `engine.http_chunks_per_file`      | `8`                    | Parallel HTTP range chunks.                    |
 | `engine.speed_limit_kbps`          | `0`                    | `0` = unlimited.                               |
 | `engine.torrent_enable_dht`        | `true`                 | DHT for magnet links.                          |
+| `engine.default_priority`          | `normal`               | Default lane: `high`/`normal`/`low`.           |
 | `sleep_module.enabled`             | `false`                | Default-off.                                   |
-| `sleep_module.countdown_seconds`   | `45`                   | Countdown before suspend.                      |
-| `sleep_module.trigger`             | `on_queue_idle`        | When to arm.                                   |
+| `sleep_module.countdown_seconds`   | `45`                   | Countdown before the power action.             |
+| `sleep_module.trigger`             | `on_queue_idle`        | `after_complete`/`on_queue_idle`/`manual`.     |
+| `sleep_module.action`              | `sleep`                | `sleep`/`hibernate`/`shutdown`.                |
 | `sleep_module.cancel_on_failure`   | `true`                 | Stay awake if suspend fails.                   |
+| `sleep_module.require_all_verified`| `true`                 | Verified-gate: refuse while any completion is unverified. |
 
 ---
 
@@ -313,12 +361,12 @@ See [`PORTABILITY.md`](./PORTABILITY.md) for the full list. In short:
 - **Zero** orphan / zombie child processes - `clean_shutdown()` runs on
   window-close, tray-quit, SIGINT and SIGTERM, killing every tracked PID.
 - All configuration, state, and data live under the executable's directory in
-  `./data/{downloads,torrents,logs,tmp,webview}` + `config.json` + `queue.json`.
-- `config.json` and `queue.json` are written with temp-file -> rename atomic
-  flushes.
+  `./data/{downloads,torrents,logs,tmp,webview,journal,quarantine,profiles,locales,manifests,diagnostics}` + `config.json` + `queue.json`. Downloads may be configured to an external drive/mount while staging stays on that destination's volume when possible.
+- `config.json`, `queue.json` and per-job journals in `data/journal/` are
+  written with temp-file -> rename atomic flushes.
 - The sleep module defaults to disabled, runs a 45 s cancellable countdown,
-  flushes atomically before suspend, stays awake on failure, and never force
-  power-off.
+  flushes atomically before suspend/hibernate/shutdown, gates on verified
+  completions, stays awake on failure, and never force power-off.
 
 The `Verify portability` button in the Inspector panel walks the portable tree
 at runtime and reports any path that escaped the root or any tracked child PID

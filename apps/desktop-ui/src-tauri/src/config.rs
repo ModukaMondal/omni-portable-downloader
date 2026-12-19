@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, State};
 
+// `#[serde(default)]` on every config struct keeps older config.json files
+// (missing the v2.0.0 upgrade fields) loading cleanly: missing keys fall back
+// to the Default impls below instead of failing deserialization and resetting
+// the user's whole configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PortaConfig {
     pub download_directory: String,
     pub filename_template: String,
@@ -22,9 +27,20 @@ pub struct PortaConfig {
     pub audio: AudioCfg,
     pub engine: EngineCfg,
     pub sleep_module: SleepCfg,
+    /// Language pack code for cache_locale_engine (data/locales/<code>.json).
+    pub locale: String,
+    /// Active config profile name ("custom" or a built-in/manifest profile).
+    pub active_profile: String,
+    /// Warn before queueing a duplicate URL or expected SHA-256.
+    pub duplicate_warning: bool,
+    /// Retry attempts for transient HTTP/network failures (1..=10).
+    pub retry_max_attempts: u32,
+    /// Compute and check SHA-256 after every HTTP download.
+    pub post_download_verify: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoCfg {
     pub container: String,
     pub resolution: String,
@@ -32,6 +48,7 @@ pub struct VideoCfg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioCfg {
     pub format: String,
     pub bitrate: String,
@@ -41,19 +58,75 @@ pub struct AudioCfg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EngineCfg {
     pub max_concurrent_jobs: u32,
     pub http_chunks_per_file: u32,
     pub speed_limit_kbps: u64,
     pub torrent_enable_dht: bool,
+    /// Default scheduling lane for new jobs: high | normal | low.
+    pub default_priority: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SleepCfg {
     pub enabled: bool,
     pub countdown_seconds: u32,
     pub trigger: String,
     pub cancel_on_failure: bool,
+    /// Power action after the countdown: sleep | hibernate | shutdown.
+    pub action: String,
+    /// Verified-gate: refuse to run the action while a completed job failed
+    /// post-download verification (quarantined / checksum mismatch).
+    pub require_all_verified: bool,
+}
+
+impl Default for VideoCfg {
+    fn default() -> Self {
+        Self {
+            container: "mp4".into(),
+            resolution: "1080".into(),
+            prefer_60fps: true,
+        }
+    }
+}
+
+impl Default for AudioCfg {
+    fn default() -> Self {
+        Self {
+            format: "mp3".into(),
+            bitrate: "320".into(),
+            sample_rate: 48_000,
+            normalize_loudness: false,
+            embed_thumbnail: true,
+        }
+    }
+}
+
+impl Default for EngineCfg {
+    fn default() -> Self {
+        Self {
+            max_concurrent_jobs: 3,
+            http_chunks_per_file: 8,
+            speed_limit_kbps: 0,
+            torrent_enable_dht: true,
+            default_priority: "normal".into(),
+        }
+    }
+}
+
+impl Default for SleepCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            countdown_seconds: 45,
+            trigger: "on_queue_idle".into(),
+            cancel_on_failure: true,
+            action: "sleep".into(),
+            require_all_verified: true,
+        }
+    }
 }
 
 impl Default for PortaConfig {
@@ -63,30 +136,15 @@ impl Default for PortaConfig {
             filename_template: "{title} [{quality}].{ext}".into(),
             clipboard_watcher: true,
             default_mode: "video".into(),
-            video: VideoCfg {
-                container: "mp4".into(),
-                resolution: "1080".into(),
-                prefer_60fps: true,
-            },
-            audio: AudioCfg {
-                format: "mp3".into(),
-                bitrate: "320".into(),
-                sample_rate: 48_000,
-                normalize_loudness: false,
-                embed_thumbnail: true,
-            },
-            engine: EngineCfg {
-                max_concurrent_jobs: 3,
-                http_chunks_per_file: 8,
-                speed_limit_kbps: 0,
-                torrent_enable_dht: true,
-            },
-            sleep_module: SleepCfg {
-                enabled: false,
-                countdown_seconds: 45,
-                trigger: "on_queue_idle".into(),
-                cancel_on_failure: true,
-            },
+            video: VideoCfg::default(),
+            audio: AudioCfg::default(),
+            engine: EngineCfg::default(),
+            sleep_module: SleepCfg::default(),
+            locale: "en".into(),
+            active_profile: "custom".into(),
+            duplicate_warning: true,
+            retry_max_attempts: 4,
+            post_download_verify: true,
         }
     }
 }
@@ -155,12 +213,38 @@ pub fn sanitize_config(cfg: &mut PortaConfig) {
     ) {
         cfg.sleep_module.trigger = defaults.sleep_module.trigger;
     }
+    if !matches!(cfg.sleep_module.action.as_str(), "sleep" | "hibernate" | "shutdown") {
+        cfg.sleep_module.action = defaults.sleep_module.action;
+    }
+    if cfg.retry_max_attempts == 0 {
+        cfg.retry_max_attempts = 1;
+    } else if cfg.retry_max_attempts > 10 {
+        cfg.retry_max_attempts = 10;
+    }
+    if !matches!(cfg.engine.default_priority.as_str(), "high" | "normal" | "low") {
+        cfg.engine.default_priority = defaults.engine.default_priority;
+    }
+    let locale_ok = !cfg.locale.is_empty()
+        && cfg.locale.len() <= 16
+        && cfg
+            .locale
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !locale_ok {
+        cfg.locale = defaults.locale;
+    }
+    let profile = cfg.active_profile.trim().to_string();
+    if profile.is_empty() || profile.len() > 48 {
+        cfg.active_profile = defaults.active_profile;
+    } else {
+        cfg.active_profile = profile;
+    }
 }
 
 /// Recursively merge a partial JSON object into the serialized current config
 /// so patching `{ "video": { "container": "mkv" } }` keeps resolution and
 /// prefer_60fps instead of failing deserialization / wiping siblings.
-fn deep_merge(base: &mut Value, patch: &Value) -> Result<(), String> {
+pub fn deep_merge(base: &mut Value, patch: &Value) -> Result<(), String> {
     let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) else {
         return Err("config patch must be a JSON object".into());
     };
@@ -268,7 +352,21 @@ pub fn resolve_portable_root(_app: &AppHandle) -> PathBuf {
 }
 
 pub fn ensure_data_tree(root: &Path) -> std::io::Result<()> {
-    for sub in ["data/downloads", "data/torrents", "data/logs", "data/tmp", "data/webview", "bin"] {
+    for sub in [
+        "data/downloads",
+        "data/torrents",
+        "data/logs",
+        "data/tmp",
+        "data/tmp/omni-staging",
+        "data/webview",
+        "data/journal",
+        "data/quarantine",
+        "data/profiles",
+        "data/locales",
+        "data/manifests",
+        "data/diagnostics",
+        "bin",
+    ] {
         fs::create_dir_all(root.join(sub))?;
     }
     Ok(())
@@ -325,6 +423,12 @@ pub fn ipc_get_config(state: State<'_, PortaConfigState>) -> Value {
 
 #[tauri::command]
 pub fn ipc_set_config(state: State<'_, PortaConfigState>, patch: Value) -> Result<Value, String> {
+    apply_config_patch(&state, patch)
+}
+
+/// Shared patch path for `ipc_set_config` and profile loading. Validates,
+/// sanitizes, flushes atomically, then commits in memory.
+pub fn apply_config_patch(state: &PortaConfigState, patch: Value) -> Result<Value, String> {
     if !patch.is_object() {
         return Err("config patch must be a JSON object".into());
     }
@@ -417,6 +521,44 @@ mod tests {
         assert_eq!(cfg.video.container, "mkv");
         assert_eq!(cfg.video.resolution, "1080");
         assert!(cfg.video.prefer_60fps);
+    }
+
+    #[test]
+    fn legacy_config_without_new_fields_parses_with_defaults() {
+        let legacy = serde_json::json!({
+            "download_directory": "./data/downloads",
+            "filename_template": "{title}.{ext}",
+            "clipboard_watcher": true,
+            "default_mode": "video",
+            "video": { "container": "mp4", "resolution": "1080", "prefer_60fps": true },
+            "audio": { "format": "mp3", "bitrate": "320", "sample_rate": 48000, "normalize_loudness": false, "embed_thumbnail": true },
+            "engine": { "max_concurrent_jobs": 3, "http_chunks_per_file": 8, "speed_limit_kbps": 0, "torrent_enable_dht": true },
+            "sleep_module": { "enabled": false, "countdown_seconds": 45, "trigger": "on_queue_idle", "cancel_on_failure": true }
+        });
+        let mut c: PortaConfig = serde_json::from_value(legacy).unwrap();
+        sanitize_config(&mut c);
+        assert_eq!(c.locale, "en");
+        assert_eq!(c.sleep_module.action, "sleep");
+        assert!(c.sleep_module.require_all_verified);
+        assert_eq!(c.engine.default_priority, "normal");
+        assert_eq!(c.retry_max_attempts, 4);
+        assert_eq!(c.active_profile, "custom");
+    }
+
+    #[test]
+    fn sanitize_normalizes_new_upgrade_fields() {
+        let mut c = PortaConfig::default();
+        c.locale = "../bad locale".into();
+        c.sleep_module.action = "explode".into();
+        c.engine.default_priority = "urgent".into();
+        c.retry_max_attempts = 99;
+        c.active_profile = "   ".into();
+        sanitize_config(&mut c);
+        assert_eq!(c.locale, "en");
+        assert_eq!(c.sleep_module.action, "sleep");
+        assert_eq!(c.engine.default_priority, "normal");
+        assert_eq!(c.retry_max_attempts, 10);
+        assert_eq!(c.active_profile, "custom");
     }
 
     #[test]

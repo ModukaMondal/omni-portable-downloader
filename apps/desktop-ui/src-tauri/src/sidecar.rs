@@ -34,7 +34,11 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::config::PortaConfigState;
+use crate::integrity::verify_and_quarantine;
 use crate::is_shutting_down;
+use crate::journal::{self, load_journal, save_journal, JobJournal};
+use crate::paths;
+use crate::power::{self, PowerAction};
 
 /// Type alias for the managed Tauri state. We always wrap SidecarSupervisor
 /// in Arc so the Unix signal handler in main.rs can hold a clone across an
@@ -64,6 +68,12 @@ pub struct DownloadRequest {
     pub trim_end: Option<String>,
     pub normalize_loudness: Option<bool>,
     pub embed_thumbnail: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub speed_limit_kbps: Option<u64>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +83,12 @@ pub struct DownloadResult {
     pub title: Option<String>,
     pub path: Option<String>,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +142,8 @@ pub struct SleepToken {
     pub generation: u64,
     pub armed_at: Instant,
     pub countdown: u32,
+    /// Power action to perform when the countdown reaches zero.
+    pub action: String,
 }
 
 fn safe_job_component(job_id: &str) -> String {
@@ -498,23 +516,56 @@ pub async fn ipc_media_download(
     req: DownloadRequest,
 ) -> Result<DownloadResult, String> {
     let sv = app.state::<SidecarState>().inner().clone();
-    let cfg = app.state::<PortaConfigState>();
-    let root = cfg.root.clone();
-    let out_dir = root.join("./data/downloads");
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create downloads dir: {e}"))?;
+    let (root, cfg) = {
+        let cfg_state = app.state::<PortaConfigState>();
+        let cfg = cfg_state.cfg.lock().unwrap().clone();
+        (cfg_state.root.clone(), cfg)
+    };
+    // Honour the configured download directory (portable default or external
+    // drive/mount) instead of hard-coding data/downloads.
+    let out_dir = paths::resolve_download_dir(&root, &cfg);
+    paths::ensure_download_dir(&out_dir)?;
     let tmp_dir = root.join("data").join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
     let logs_dir = root.join("data").join("logs");
     let _ = std::fs::create_dir_all(&logs_dir);
     let ffmpeg_dir = root.join("bin");
 
-    let job_id = req.job_id.clone().unwrap_or_else(|| {
-        format!("media-{}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0))
-    });
+    let job_id = req
+        .job_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!("media-{}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0))
+        });
     let pause_flag = pause_flag_path(&root, &job_id);
+
+    let priority = req
+        .priority
+        .clone()
+        .filter(|s| matches!(s.as_str(), "high" | "normal" | "low"))
+        .unwrap_or_else(|| cfg.engine.default_priority.clone());
+    let mut journal = JobJournal::new(&job_id, "media", &req.url, &format!("{job_id}.media"));
+    journal.state = "running".into();
+    journal.priority = priority.clone();
+    journal.expected_sha256 = req.expected_sha256.clone();
+    journal.metadata = serde_json::json!({
+        "mode": req.mode,
+        "container": req.container,
+        "resolution": req.resolution,
+        "prefer_60fps": req.prefer_60fps,
+        "audio_format": req.audio_format,
+        "audio_bitrate": req.audio_bitrate,
+        "trim_start": req.trim_start,
+        "trim_end": req.trim_end,
+        "normalize_loudness": req.normalize_loudness,
+        "embed_thumbnail": req.embed_thumbnail,
+        "speed_limit_kbps": req.speed_limit_kbps,
+    });
+    let _ = save_journal(&root, &mut journal);
 
     let payload = serde_json::json!({
         "action": "download",
@@ -530,6 +581,7 @@ pub async fn ipc_media_download(
         "trim_end": req.trim_end,
         "normalize_loudness": req.normalize_loudness,
         "embed_thumbnail": req.embed_thumbnail,
+        "speed_limit_kbps": req.speed_limit_kbps,
         "no_playlist": true,
         "output_dir": out_dir.to_string_lossy(),
         "temp_dir": tmp_dir.to_string_lossy(),
@@ -551,7 +603,13 @@ pub async fn ipc_media_download(
         Ok(Err(e)) => {
             if e != "cancelled" && e != "shutdown" {
                 log_media_error(&root2, &job_id, &e);
+                journal.state = "error".into();
+                journal.error_code = Some("MEDIA_ERROR".into());
+                journal.message = Some(e.clone());
             } else if e == "cancelled" {
+                journal.state = "cancelled".into();
+                journal.error_code = Some("CANCELLED".into());
+                journal.message = Some("cancelled by user".into());
                 let _ = app.emit(
                     "media://progress",
                     MediaProgress {
@@ -566,12 +624,65 @@ pub async fn ipc_media_download(
                         path: None,
                     },
                 );
+            } else {
+                // shutdown: keep the journal resumable across restarts.
+                journal.state = "paused".into();
+                journal.message = Some("interrupted by app exit; resume from journal".into());
+            }
+            let _ = save_journal(&root2, &mut journal);
+            if journal.state == "error" {
+                let _ = app.emit(
+                    "media://progress",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "downloaded_bytes": 0,
+                        "total_bytes": 0,
+                        "bytes_per_sec": 0,
+                        "percent": 0.0,
+                        "state": "error",
+                        "path": null,
+                        "message": journal.message,
+                        "error_code": "MEDIA_ERROR",
+                    }),
+                );
+            } else if e == "shutdown" {
+                let _ = app.emit(
+                    "media://progress",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "downloaded_bytes": 0,
+                        "total_bytes": 0,
+                        "bytes_per_sec": 0,
+                        "percent": 0.0,
+                        "state": "paused",
+                        "path": null,
+                        "message": "interrupted by app exit; resume from journal",
+                    }),
+                );
             }
             return Err(e);
         }
         Err(e) => {
             let msg = format!("media worker task failed: {e}");
             log_media_error(&root2, &job_id, &msg);
+            journal.state = "error".into();
+            journal.error_code = Some("MEDIA_ERROR".into());
+            journal.message = Some(msg.clone());
+            let _ = save_journal(&root2, &mut journal);
+            let _ = app.emit(
+                "media://progress",
+                serde_json::json!({
+                    "job_id": job_id,
+                    "downloaded_bytes": 0,
+                    "total_bytes": 0,
+                    "bytes_per_sec": 0,
+                    "percent": 0.0,
+                    "state": "error",
+                    "path": null,
+                    "message": msg,
+                    "error_code": "MEDIA_ERROR",
+                }),
+            );
             return Err(msg);
         }
     };
@@ -586,19 +697,64 @@ pub async fn ipc_media_download(
         None
     };
     let mut path = raw.get("path").and_then(|v| v.as_str()).map(String::from);
+    let mut error_code: Option<String> = None;
+    let mut sha256_out: Option<String> = None;
+    let mut verified_out: Option<bool> = None;
     if status == "completed" {
         // The UI only transitions to completed once the final file is
-        // verified inside <root>/data/downloads. A completed status without
-        // a valid on-disk output is reported as an error instead of hanging
-        // the job card at 99%.
+        // verified inside the configured download directory. A completed
+        // status without a valid on-disk output is reported as an error
+        // instead of hanging the job card at 99%.
         match path.as_deref() {
-            Some(reported) => match crate::router::resolve_media_output(&root, reported) {
+            Some(reported) => match crate::router::resolve_media_output_in(&root, &out_dir, reported) {
                 Ok(resolved) => {
-                    path = Some(resolved.to_string_lossy().into_owned());
+                    let resolved_str = resolved.to_string_lossy().into_owned();
+                    match crate::http_dl::sha256_of_file(&resolved) {
+                        Ok(sha) => {
+                            sha256_out = Some(sha.clone());
+                            let expected = journal
+                                .expected_sha256
+                                .clone()
+                                .or_else(|| req.expected_sha256.clone());
+                            match verify_and_quarantine(&root, &resolved, expected.as_deref()) {
+                                Ok(info) if info.verified => {
+                                    verified_out = Some(true);
+                                    path = Some(resolved_str);
+                                    journal.sha256 = Some(info.sha256);
+                                }
+                                Ok(info) => {
+                                    // Quarantined: corrupt artifact never stays in downloads.
+                                    verified_out = Some(false);
+                                    error_code = Some("CHECKSUM_MISMATCH".into());
+                                    status = "error".into();
+                                    message = info.message.clone().or_else(|| {
+                                        Some("SHA-256 mismatch; file moved to quarantine".into())
+                                    });
+                                    journal.quarantined_path = info.quarantined_path.clone();
+                                    path = None;
+                                }
+                                Err(e) => {
+                                    status = "error".into();
+                                    error_code = Some("VERIFY_FAILED".into());
+                                    message = Some(e.clone());
+                                    path = None;
+                                    log_media_error(&root, &job_id, &e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            status = "error".into();
+                            error_code = Some("VERIFY_FAILED".into());
+                            message = Some(e.clone());
+                            path = None;
+                            log_media_error(&root, &job_id, &e);
+                        }
+                    }
                 }
                 Err(e) => {
                     log_media_error(&root, &job_id, &e);
                     status = "error".into();
+                    error_code = Some("OUTPUT_REJECTED".into());
                     message = Some(e);
                     path = None;
                 }
@@ -607,6 +763,7 @@ pub async fn ipc_media_download(
                 let e = "media worker reported completed without an output path".to_string();
                 log_media_error(&root, &job_id, &e);
                 status = "error".into();
+                error_code = Some("OUTPUT_REJECTED".into());
                 message = Some(e);
             }
         }
@@ -616,12 +773,81 @@ pub async fn ipc_media_download(
             log_media_error(&root, &job_id, m);
         }
     }
+    // Final journal update.
+    if status == "completed" {
+        journal.state = "completed".into();
+        journal.output_path = path.clone();
+        journal.verified = verified_out;
+        journal.error_code = None;
+        journal.message = None;
+        if let Some(ref p) = path {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            journal.total_bytes = size;
+            journal.downloaded_bytes = size;
+            if let Some(name) = std::path::Path::new(p).file_name().and_then(|n| n.to_str()) {
+                journal.output_filename = name.to_string();
+            }
+        }
+    } else {
+        journal.state = "error".into();
+        journal.error_code = error_code.clone().or_else(|| Some("MEDIA_ERROR".into()));
+        journal.message = message.clone();
+        journal.verified = verified_out;
+    }
+    let _ = save_journal(&root, &mut journal);
+
+    // Authoritative terminal event after path containment + SHA-256
+    // verification. The worker emits its own `completed` line before Rust
+    // verifies; this event is what lets a journal-resumed (no foreground
+    // invoke) card flip to error when the artifact was quarantined, and
+    // carries the verified sha256 on success.
+    if status == "completed" {
+        if let Some(ref p) = path {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let _ = app.emit(
+                "media://progress",
+                serde_json::json!({
+                    "job_id": job_id,
+                    "downloaded_bytes": size,
+                    "total_bytes": size,
+                    "bytes_per_sec": 0,
+                    "percent": 100.0,
+                    "state": "completed",
+                    "path": p,
+                    "sha256": sha256_out,
+                    "verified": true,
+                    "message": null,
+                }),
+            );
+        }
+    } else if status != "cancelled" {
+        let _ = app.emit(
+            "media://progress",
+            serde_json::json!({
+                "job_id": job_id,
+                "downloaded_bytes": journal.downloaded_bytes,
+                "total_bytes": journal.total_bytes,
+                "bytes_per_sec": 0,
+                "percent": 0.0,
+                "state": "error",
+                "path": null,
+                "message": message,
+                "error_code": error_code,
+                "quarantined_path": journal.quarantined_path,
+                "verified": verified_out,
+            }),
+        );
+    }
+
     Ok(DownloadResult {
         status,
         job_id: raw.get("job_id").and_then(|v| v.as_str()).map(String::from),
         title: raw.get("title").and_then(|v| v.as_str()).map(String::from),
         path,
         message,
+        error_code,
+        sha256: sha256_out,
+        verified: verified_out,
     })
 }
 
@@ -629,12 +855,23 @@ pub async fn ipc_media_download(
 pub fn ipc_media_pause(app: AppHandle, job_id: String) -> bool {
     let sv = app.state::<SidecarState>();
     let cfg = app.state::<PortaConfigState>();
-    let found = if let Some(ctrl) = sv.media_controls.lock().get(&job_id) {
+    let mut found = if let Some(ctrl) = sv.media_controls.lock().get(&job_id) {
         ctrl.paused.store(true, Ordering::SeqCst);
         true
     } else {
         false
     };
+    if !found {
+        // Reboot-safe: a restored media job is only present in the journal.
+        if let Some(mut j) = load_journal(&cfg.root, &job_id) {
+            if j.kind == "media" && !matches!(j.state.as_str(), "completed" | "cancelled") {
+                j.state = "paused".into();
+                j.message = Some("paused by user".into());
+                let _ = save_journal(&cfg.root, &mut j);
+                found = true;
+            }
+        }
+    }
     if found {
         set_pause_flag(&cfg.root, &job_id, true);
         let _ = app.emit(
@@ -656,9 +893,10 @@ pub fn ipc_media_pause(app: AppHandle, job_id: String) -> bool {
 }
 
 #[tauri::command]
-pub fn ipc_media_resume(app: AppHandle, job_id: String) -> bool {
-    let sv = app.state::<SidecarState>();
+pub async fn ipc_media_resume(app: AppHandle, job_id: String) -> bool {
+    let sv = app.state::<SidecarState>().inner().clone();
     let cfg = app.state::<PortaConfigState>();
+    let root = cfg.root.clone();
     let found = if let Some(ctrl) = sv.media_controls.lock().get(&job_id) {
         ctrl.paused.store(false, Ordering::SeqCst);
         true
@@ -666,7 +904,7 @@ pub fn ipc_media_resume(app: AppHandle, job_id: String) -> bool {
         false
     };
     if found {
-        set_pause_flag(&cfg.root, &job_id, false);
+        set_pause_flag(&root, &job_id, false);
         let _ = app.emit(
             "media://progress",
             MediaProgress {
@@ -681,20 +919,108 @@ pub fn ipc_media_resume(app: AppHandle, job_id: String) -> bool {
                 path: None,
             },
         );
+        return true;
     }
-    found
+    // Journal-backed resume for a media job restored after restart: rebuild
+    // the worker request from the recorded metadata and start it again.
+    let Some(mut j) = load_journal(&root, &job_id) else {
+        return false;
+    };
+    if j.kind != "media"
+        || !matches!(j.state.as_str(), "paused" | "queued" | "retrying")
+    {
+        return false;
+    }
+    let req = request_from_media_journal(&j, &job_id);
+    j.state = "queued".into();
+    j.message = Some("re-queued from journal".into());
+    let _ = save_journal(&root, &mut j);
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        let _ = ipc_media_download(app2, req).await;
+    });
+    true
+}
+
+/// Rebuild a worker DownloadRequest from a media journal. Every recorded
+/// option (mode, container, resolution, fps preference, audio format/bitrate,
+/// trims, loudness, thumbnail) is restored verbatim so Pause/Resume and
+/// Update Download Link behave identically across every video/audio format.
+pub fn request_from_media_journal(j: &JobJournal, job_id: &str) -> DownloadRequest {
+    let meta = &j.metadata;
+    let s = |key: &str| meta.get(key).and_then(|v| v.as_str()).map(String::from);
+    let b = |key: &str| meta.get(key).and_then(|v| v.as_bool());
+    DownloadRequest {
+        job_id: Some(job_id.to_string()),
+        url: j.url.clone(),
+        mode: s("mode").unwrap_or_else(|| "video".into()),
+        container: s("container"),
+        resolution: s("resolution"),
+        prefer_60fps: b("prefer_60fps"),
+        audio_format: s("audio_format"),
+        audio_bitrate: s("audio_bitrate"),
+        trim_start: s("trim_start"),
+        trim_end: s("trim_end"),
+        normalize_loudness: b("normalize_loudness"),
+        embed_thumbnail: b("embed_thumbnail"),
+        priority: Some(j.priority.clone()),
+        speed_limit_kbps: meta.get("speed_limit_kbps").and_then(|v| v.as_u64()),
+        expected_sha256: j.expected_sha256.clone(),
+    }
+}
+
+/// Update Download Link for an extractor/media job: swap the source URL,
+/// keep every format/quality option from the journal, and re-run the worker.
+#[tauri::command]
+pub async fn ipc_media_update_link(
+    app: AppHandle,
+    job_id: String,
+    new_url: String,
+) -> Result<DownloadResult, String> {
+    let url = new_url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("new link must start with http:// or https://".into());
+    }
+    let root = app.state::<PortaConfigState>().root.clone();
+    let Some(mut j) = load_journal(&root, &job_id) else {
+        return Err(format!("no journal found for job {job_id}"));
+    };
+    if j.kind != "media" {
+        return Err(format!(
+            "job {job_id} is a {} job; media Update Link only applies to media jobs",
+            j.kind
+        ));
+    }
+    j.url = url.to_string();
+    j.state = "queued".into();
+    j.error_code = None;
+    j.message = Some("link updated; re-running with the same options".into());
+    let _ = save_journal(&root, &mut j);
+    let req = request_from_media_journal(&j, &job_id);
+    ipc_media_download(app, req).await
 }
 
 #[tauri::command]
 pub fn ipc_media_cancel(app: AppHandle, job_id: String) -> bool {
     let sv = app.state::<SidecarState>();
     let cfg = app.state::<PortaConfigState>();
-    let found = if let Some(ctrl) = sv.media_controls.lock().get(&job_id) {
+    let mut found = if let Some(ctrl) = sv.media_controls.lock().get(&job_id) {
         ctrl.cancelled.store(true, Ordering::SeqCst);
         true
     } else {
         false
     };
+    if !found {
+        if let Some(mut j) = load_journal(&cfg.root, &job_id) {
+            if j.kind == "media" && !matches!(j.state.as_str(), "completed" | "cancelled") {
+                j.state = "cancelled".into();
+                j.message = Some("cancelled by user".into());
+                j.error_code = Some("CANCELLED".into());
+                let _ = save_journal(&cfg.root, &mut j);
+                found = true;
+            }
+        }
+    }
     if found {
         set_pause_flag(&cfg.root, &job_id, false);
         let _ = app.emit(
@@ -809,24 +1135,54 @@ pub fn ipc_verify_portability(app: AppHandle) -> Result<serde_json::Value, Strin
 pub fn ipc_sleep_module_status(app: AppHandle) -> serde_json::Value {
     let sv = app.state::<SidecarState>();
     let armed = sv.sleep_armed.lock().clone();
+    let (enabled, trigger, default_action, gate_required) = match app.try_state::<PortaConfigState>() {
+        Some(c) => {
+            let s = c.cfg.lock().unwrap().sleep_module.clone();
+            (s.enabled, s.trigger, s.action, s.require_all_verified)
+        }
+        None => (false, "on_queue_idle".into(), "sleep".into(), true),
+    };
+    let (gate_ok, blockers) = match app.try_state::<PortaConfigState>() {
+        Some(c) => journal::all_completed_verified(&c.root),
+        None => (true, Vec::new()),
+    };
     serde_json::json!({
         "armed": armed.is_some(),
         "armed_at": armed.as_ref().map(|t| t.armed_at.elapsed().as_secs()),
         "countdown": armed.as_ref().map(|t| t.countdown),
         "generation": armed.as_ref().map(|t| t.generation),
+        "action": armed.as_ref().map(|t| t.action.clone()).unwrap_or(default_action),
+        "enabled": enabled,
+        "trigger": trigger,
+        "require_all_verified": gate_required,
+        "verify_gate_ok": gate_ok,
+        "unverified_jobs": blockers,
     })
 }
 
-#[tauri::command]
-pub async fn ipc_sleep_module_arm(app: AppHandle, countdown: Option<u32>) -> Result<(), String> {
+fn arm_sleep_internal(app: &AppHandle, countdown: Option<u32>) -> Result<(), String> {
     let sv = app.state::<SidecarState>().inner().clone();
     let cfg = app.state::<PortaConfigState>();
-    let countdown = countdown.unwrap_or_else(|| cfg.cfg.lock().unwrap().sleep_module.countdown_seconds);
-
+    let (default_countdown, action, require_verified) = {
+        let s = cfg.cfg.lock().unwrap().sleep_module.clone();
+        (s.countdown_seconds, s.action, s.require_all_verified)
+    };
+    let countdown = countdown.unwrap_or(default_countdown).clamp(1, 3600);
+    if require_verified {
+        let (ok, blockers) = journal::all_completed_verified(&cfg.root);
+        if !ok {
+            return Err(format!(
+                "VERIFY_GATE: refusing to arm {} - completed job(s) failed verification or were quarantined: {} (review data/quarantine/ or disable require_all_verified)",
+                action,
+                blockers.join(", ")
+            ));
+        }
+    }
     let token = SleepToken {
         generation: next_generation(),
         armed_at: Instant::now(),
         countdown,
+        action,
     };
     *sv.sleep_armed.lock() = Some(token.clone());
 
@@ -836,6 +1192,11 @@ pub async fn ipc_sleep_module_arm(app: AppHandle, countdown: Option<u32>) -> Res
         run_sleep_countdown(app2, sv2, token).await;
     });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn ipc_sleep_module_arm(app: AppHandle, countdown: Option<u32>) -> Result<(), String> {
+    arm_sleep_internal(&app, countdown)
 }
 
 #[tauri::command]
@@ -850,6 +1211,39 @@ pub fn ipc_sleep_module_cancel(app: AppHandle) -> Result<bool, String> {
     } else {
         Ok(false)
     }
+}
+
+/// Auto-trigger hook called by the frontend when the queue drains
+/// (`event = "queue_idle"`) or when a job finishes (`event = "completed"`).
+/// Honours `sleep_module.enabled` and `sleep_module.trigger`:
+///   on_queue_idle -> "queue_idle"
+///   after_complete -> "completed"
+///   manual -> never auto-arms
+#[tauri::command]
+pub fn ipc_sleep_module_on_event(app: AppHandle, event: String) -> Result<bool, String> {
+    let cfg = app.state::<PortaConfigState>();
+    let (enabled, trigger) = {
+        let s = cfg.cfg.lock().unwrap().sleep_module.clone();
+        (s.enabled, s.trigger)
+    };
+    if !enabled {
+        return Ok(false);
+    }
+    let should_fire = match trigger.as_str() {
+        "on_queue_idle" => event == "queue_idle",
+        "after_complete" => event == "completed",
+        _ => false,
+    };
+    if !should_fire {
+        return Ok(false);
+    }
+    let sv = app.state::<SidecarState>();
+    if sv.sleep_armed.lock().is_some() {
+        return Ok(false);
+    }
+    drop(cfg);
+    arm_sleep_internal(&app, None)?;
+    Ok(true)
 }
 
 async fn run_sleep_countdown(app: AppHandle, sv: Arc<SidecarSupervisor>, token: SleepToken) {
@@ -874,20 +1268,58 @@ async fn run_sleep_countdown(app: AppHandle, sv: Arc<SidecarSupervisor>, token: 
 
         let _ = app.emit(
             "sleep://tick",
-            serde_json::json!({ "remaining": remaining, "total": token.countdown }),
+            serde_json::json!({ "remaining": remaining, "total": token.countdown, "action": token.action }),
         );
 
         if remaining == 0 {
-            // Atomic flush before suspend - both config.json and data/queue.json.
+            // Verified-gate re-check at zero: a job that finished while the
+            // countdown ran can still block the power action.
+            let (require_verified, root, action_name) = match app.try_state::<PortaConfigState>() {
+                Some(c) => {
+                    let s = c.cfg.lock().unwrap().sleep_module.clone();
+                    (s.require_all_verified, c.root.clone(), token.action.clone())
+                }
+                None => (false, PathBuf::new(), token.action.clone()),
+            };
+            if require_verified {
+                let (ok, blockers) = journal::all_completed_verified(&root);
+                if !ok {
+                    let msg = format!(
+                        "VERIFY_GATE: blocking {} - completed job(s) failed verification: {}",
+                        action_name,
+                        blockers.join(", ")
+                    );
+                    log::warn!("[sleep] {msg}; staying awake");
+                    let _ = app.emit("sleep://error", serde_json::json!({"message": msg, "code": "VERIFY_GATE"}));
+                    *sv.sleep_armed.lock() = None;
+                    return;
+                }
+            }
+            // Atomic flush before suspend/shutdown - config.json + data/queue.json.
             if let Some(cfg) = app.try_state::<PortaConfigState>() {
                 let _ = cfg.flush_atomic();
                 let _ = cfg.flush_queue_atomic();
             }
-            let _ = app.emit("sleep://suspending", serde_json::json!({}));
-            // Stay-awake-on-failure: if suspend_system fails, log and keep running.
-            if let Err(e) = suspend_system() {
-                log::warn!("[sleep] suspend failed: {e}; staying awake");
-                let _ = app.emit("sleep://error", serde_json::json!({"message": e.to_string()}));
+            let _ = app.emit(
+                "sleep://suspending",
+                serde_json::json!({ "action": action_name }),
+            );
+            let action = PowerAction::parse(&token.action);
+            match power::perform_power_action(action) {
+                Ok(backend) => {
+                    let _ = app.emit(
+                        "sleep://done",
+                        serde_json::json!({ "action": action.as_str(), "backend": backend }),
+                    );
+                }
+                Err(e) => {
+                    // Stay-awake-on-failure: if the power action fails, log and keep running.
+                    log::warn!("[sleep] {} failed: {e}; staying awake", action.as_str());
+                    let _ = app.emit(
+                        "sleep://error",
+                        serde_json::json!({ "message": e, "action": action.as_str() }),
+                    );
+                }
             }
             // Disarm.
             *sv.sleep_armed.lock() = None;
@@ -896,43 +1328,6 @@ async fn run_sleep_countdown(app: AppHandle, sv: Arc<SidecarSupervisor>, token: 
 
         remaining -= 1;
         tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-fn suspend_system() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let status = unsafe { windows_sys::Win32::System::Power::SetSuspendState(0, 0, 0) };
-        if status == 0 {
-            return Err("SetSuspendState returned 0".into());
-        }
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let out = std::process::Command::new("systemctl")
-            .arg("suspend")
-            .output();
-        match out {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => Err(format!("systemctl suspend failed: {}", o.status)),
-            Err(e) => Err(format!("systemctl suspend failed: {e}")),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("pmset")
-            .args(["sleepnow"])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => Err(format!("pmset sleepnow failed: {}", o.status)),
-            Err(e) => Err(format!("pmset sleepnow failed: {e}")),
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        Err("suspend not implemented on this platform".into())
     }
 }
 

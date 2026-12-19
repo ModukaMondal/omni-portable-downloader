@@ -18,6 +18,15 @@ mod router;
 mod http_dl;
 mod torrent;
 mod sidecar;
+mod paths;
+mod journal;
+mod governor;
+mod reveal;
+mod integrity;
+mod diagnostics;
+mod locale;
+mod power;
+mod profiles;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,13 +157,27 @@ fn clean_shutdown(app: &tauri::AppHandle, supervisor: Arc<SidecarSupervisor>) {
         reg.shutdown_all();
     }
 
-    // 3. Flush the config + queue atomically (temp -> rename).
+    // 3. Flush the config + queue atomically (temp -> rename) and make sure
+    //    every in-flight HTTP/media journal is marked paused so a restart can
+    //    resume from the recorded offsets.
     if let Some(state) = app.try_state::<PortaConfigState>() {
         let _ = state.flush_atomic();
         let _ = state.flush_queue_atomic();
+        let recovered = journal::recover_stale_jobs(&state.root);
+        if recovered > 0 {
+            log::info!("[shutdown] marked {recovered} in-flight journal(s) paused for resume");
+        }
+        // 4. Sandboxed temp cleanup: stale staging is removed, paused/queued
+        //    staging referenced by a journal is kept for resume.
+        let report = diagnostics::cleanup_temp(&state.root);
+        if report.freed_bytes > 0 || !report.removed_paths.is_empty() {
+            log::info!(
+                "[shutdown] temp cleanup removed {} item(s), freed {} bytes",
+                report.removed_paths.len(),
+                report.freed_bytes
+            );
+        }
     }
-
-    // 4. Sidecar supervisor already killed everything in step 1.
 
     log::info!("[shutdown] complete");
 }
@@ -216,12 +239,41 @@ pub fn run() {
             // in release, or the workspace root in dev.
             let porta_root = config::resolve_portable_root(app.handle());
             log::info!("[portable] root = {}", porta_root.display());
+            // Startup self-check: the same resolver ipc_torrent_status and
+            // ipc_torrent_add use, logged once so Diagnostics/support logs
+            // show which torrent engine the built app actually found.
+            match torrent::find_torrent_backend(&porta_root) {
+                Some((path, backend)) => {
+                    log::info!("[torrent] backend = {backend} ({})", path.display());
+                }
+                None => log::warn!(
+                    "[torrent] no backend found; checked {}\\bin and PATH (torrent jobs will fail with NO_TORRENT_BACKEND)",
+                    porta_root.display()
+                ),
+            }
 
             // Re-apply env in case the early root differed (dev vs release).
             enforce_portable_env(&porta_root);
 
             // Make sure the portable data tree exists up-front.
             config::ensure_data_tree(&porta_root)?;
+            paths::ensure_extra_dirs(&porta_root)?;
+
+            // Recover crash-interrupted jobs: anything still marked running
+            // becomes paused with its journal intact so the UI offers Resume.
+            let recovered = journal::recover_stale_jobs(&porta_root);
+            if recovered > 0 {
+                log::info!("[journal] recovered {recovered} in-flight job(s) as paused");
+            }
+            // Sandboxed temp cleanup at startup (keeps paused/queued staging).
+            let cleaned = diagnostics::cleanup_temp(&porta_root);
+            if !cleaned.removed_paths.is_empty() {
+                log::info!(
+                    "[startup] temp cleanup removed {} stale item(s), freed {} bytes",
+                    cleaned.removed_paths.len(),
+                    cleaned.freed_bytes
+                );
+            }
 
             // Load (or create) the atomic config.json + data/queue.json.
             let cfg = PortaConfigState::load(&porta_root)?;
@@ -233,6 +285,14 @@ pub fn run() {
 
             // Torrent registry shared across torrent IPC commands.
             app.manage(Arc::new(TorrentRegistry::new()));
+
+            // Global engine governor: concurrency slots, priority lanes and
+            // speed-limit token buckets shared by every HTTP job.
+            app.manage(Arc::new(governor::EngineGovernor::new()));
+
+            // cache_locale_engine: JSON language packs under data/locales/
+            // with built-in English fallback.
+            app.manage(Arc::new(locale::LocaleEngine::new(porta_root.clone())));
 
             // Install explicit SIGINT/SIGTERM handler on Unix.
             #[cfg(unix)]
@@ -274,8 +334,13 @@ pub fn run() {
             http_dl::ipc_http_pause,
             http_dl::ipc_http_resume,
             http_dl::ipc_http_cancel,
+            http_dl::ipc_find_duplicate,
+            http_dl::ipc_http_probe_link,
+            http_dl::ipc_http_update_link,
+            http_dl::ipc_http_set_options,
             torrent::ipc_torrent_add,
             torrent::ipc_torrent_list,
+            torrent::ipc_torrent_status,
             torrent::ipc_torrent_pause,
             torrent::ipc_torrent_resume,
             torrent::ipc_torrent_cancel,
@@ -284,11 +349,34 @@ pub fn run() {
             sidecar::ipc_media_pause,
             sidecar::ipc_media_resume,
             sidecar::ipc_media_cancel,
+            sidecar::ipc_media_update_link,
             sidecar::ipc_inspect_file,
             sidecar::ipc_verify_portability,
             sidecar::ipc_sleep_module_status,
             sidecar::ipc_sleep_module_arm,
             sidecar::ipc_sleep_module_cancel,
+            sidecar::ipc_sleep_module_on_event,
+            paths::ipc_paths_info,
+            paths::ipc_reset_download_dir,
+            paths::ipc_pick_folder,
+            reveal::ipc_reveal_path,
+            journal::ipc_journal_list,
+            journal::ipc_journal_get,
+            journal::ipc_journal_clear,
+            governor::ipc_engine_status,
+            integrity::ipc_verify_file,
+            integrity::ipc_ffmpeg_preset,
+            integrity::ipc_verify_magnet,
+            diagnostics::ipc_diagnostics_snapshot,
+            diagnostics::ipc_export_support_log,
+            diagnostics::ipc_cleanup_temp,
+            locale::ipc_locale_get,
+            locale::ipc_locale_set,
+            locale::ipc_locale_list,
+            profiles::ipc_profiles_list,
+            profiles::ipc_profile_apply,
+            profiles::ipc_profile_import,
+            profiles::ipc_profile_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Omni Portable Downloader");

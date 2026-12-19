@@ -11,6 +11,13 @@ const loading = ref(true);
 const saving = ref(false);
 const error = ref<string | null>(null);
 const savedMsg = ref<string | null>(null);
+const pathsInfo = ref<any>(null);
+const profiles = ref<any[]>([]);
+const localeList = ref<string[]>([]);
+const profileMsg = ref<string | null>(null);
+const importText = ref("");
+const importName = ref("");
+const exportInfo = ref<any>(null);
 let msgTimer: number | null = null;
 
 function flash(msg: string) {
@@ -19,7 +26,7 @@ function flash(msg: string) {
   msgTimer = window.setTimeout(() => {
     savedMsg.value = null;
     msgTimer = null;
-  }, 1800);
+  }, 2200);
 }
 
 async function load() {
@@ -32,6 +39,35 @@ async function load() {
   } finally {
     loading.value = false;
   }
+  await Promise.all([loadPaths(), loadProfiles(), loadLocales()]);
+}
+
+async function loadPaths() {
+  try {
+    pathsInfo.value = await invoke<any>("ipc_paths_info");
+  } catch {
+    pathsInfo.value = null;
+  }
+}
+
+async function loadProfiles() {
+  try {
+    const list = await invoke<any[]>("ipc_profiles_list");
+    profiles.value = Array.isArray(list) ? list : [];
+  } catch {
+    profiles.value = [];
+  }
+}
+
+async function loadLocales() {
+  try {
+    const list = await invoke<string[]>("ipc_locale_list");
+    localeList.value = Array.isArray(list) ? list : [];
+    const cur = config.value?.locale || "en";
+    if (!localeList.value.includes(cur)) localeList.value.push(cur);
+  } catch {
+    localeList.value = [];
+  }
 }
 
 async function save() {
@@ -39,9 +75,11 @@ async function save() {
   saving.value = true;
   error.value = null;
   try {
-    const next = await invoke("ipc_set_config", { patch: config.value });
+    const next = await invoke<any>("ipc_set_config", { patch: config.value });
     config.value = next;
     store.applyConfig(next);
+    await store.loadLocale(next.locale);
+    await loadPaths();
     flash("Saved (atomic flush).");
   } catch (e) {
     error.value = friendlyError(e);
@@ -54,14 +92,102 @@ async function reset() {
   saving.value = true;
   error.value = null;
   try {
-    const next = await invoke("ipc_reset_config");
+    const next = await invoke<any>("ipc_reset_config");
     config.value = next;
     store.applyConfig(next);
+    await loadPaths();
     flash("Reset to defaults.");
   } catch (e) {
     error.value = friendlyError(e);
   } finally {
     saving.value = false;
+  }
+}
+
+async function browseFolder() {
+  if (!config.value) return;
+  error.value = null;
+  try {
+    const picked = await invoke<string | null>("ipc_pick_folder", {
+      title: "Choose download folder",
+      initial: config.value.download_directory || null,
+    });
+    if (picked) {
+      config.value.download_directory = picked;
+      const next = await invoke<any>("ipc_set_config", { patch: { download_directory: picked } });
+      config.value = next;
+      store.applyConfig(next);
+      await loadPaths();
+      flash("Download directory updated.");
+    }
+  } catch (e) {
+    error.value = friendlyError(e);
+  }
+}
+
+async function resetDownloadDir() {
+  if (!config.value) return;
+  error.value = null;
+  try {
+    const next = await invoke<any>("ipc_reset_download_dir");
+    config.value = next;
+    store.applyConfig(next);
+    await loadPaths();
+    flash("Download directory reset to ./data/downloads.");
+  } catch (e) {
+    error.value = friendlyError(e);
+  }
+}
+
+async function applyProfile(name: string) {
+  profileMsg.value = null;
+  error.value = null;
+  try {
+    const next = await invoke<any>("ipc_profile_apply", { name, patch: null });
+    config.value = next;
+    store.applyConfig(next);
+    await loadPaths();
+    profileMsg.value = `Applied profile: ${name}`;
+  } catch (e) {
+    profileMsg.value = friendlyError(e);
+  }
+}
+
+async function importProfile() {
+  profileMsg.value = null;
+  if (!importText.value.trim()) {
+    profileMsg.value = "Paste a JSON or YAML profile manifest first.";
+    return;
+  }
+  try {
+    const next = await invoke<any>("ipc_profile_import", {
+      content: importText.value,
+      name: importName.value.trim() || null,
+      save: true,
+    });
+    config.value = next;
+    store.applyConfig(next);
+    await loadProfiles();
+    await loadPaths();
+    profileMsg.value = "Profile imported and applied.";
+  } catch (e) {
+    profileMsg.value = friendlyError(e);
+  }
+}
+
+async function exportProfile(current: boolean, format: "json" | "yaml") {
+  profileMsg.value = null;
+  exportInfo.value = null;
+  try {
+    const info = await invoke<any>("ipc_profile_export", {
+      name: current ? null : (config.value?.active_profile || "low_data"),
+      format,
+      currentConfig: current,
+    });
+    exportInfo.value = info;
+    profileMsg.value = `Exported ${info.format} profile to ${info.path}`;
+  } catch (e) {
+    profileMsg.value = friendlyError(e);
   }
 }
 
@@ -79,8 +205,22 @@ onUnmounted(() => {
       <div v-else-if="error && !config" class="inline-error">{{ error }}</div>
       <div v-else-if="config">
         <div class="field">
-          <label>Download directory (relative to portable root)</label>
-          <input v-model="config.download_directory" />
+          <label>Download directory (relative to portable root, absolute drive/mount path, or external volume)</label>
+          <div class="row-actions">
+            <input v-model="config.download_directory" class="grow" placeholder="./data/downloads or D:\Media or /mnt/storage/Videos" />
+            <button type="button" @click="browseFolder">Browse...</button>
+            <button type="button" @click="resetDownloadDir">Reset to Portable Default</button>
+          </div>
+          <div v-if="pathsInfo" class="path-info">
+            <div><strong>Resolved:</strong> <span class="mono">{{ pathsInfo.resolved }}</span></div>
+            <div>
+              {{ pathsInfo.external ? "External/absolute path" : "Portable relative path" }} &middot;
+              {{ pathsInfo.exists ? "exists" : "will be created" }} &middot;
+              {{ pathsInfo.writable ? "writable" : "not writable" }} &middot;
+              {{ pathsInfo.same_mount_as_root ? "same mount as root (fast atomic rename)" : "different mount (same-drive staging before atomic move)" }}
+            </div>
+            <div class="dim">{{ pathsInfo.staging_hint }}</div>
+          </div>
         </div>
         <div class="field">
           <label>Filename template</label>
@@ -95,6 +235,32 @@ onUnmounted(() => {
             <option value="video">Video</option>
             <option value="audio">Audio</option>
           </select>
+        </div>
+        <div class="about-grid">
+          <div class="field">
+            <label>Default priority lane</label>
+            <select v-model="config.engine.default_priority">
+              <option value="high">High</option>
+              <option value="normal">Normal</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Locale</label>
+            <select v-model="config.locale">
+              <option v-for="l in (localeList.length ? localeList : ['en'])" :key="l" :value="l">{{ l }}</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="check-label"><input type="checkbox" v-model="config.duplicate_warning" /> Warn on duplicate URL / SHA-256 before queueing</label>
+          </div>
+          <div class="field">
+            <label class="check-label"><input type="checkbox" v-model="config.post_download_verify" /> Verify SHA-256 after every download (quarantine corrupt output)</label>
+          </div>
+          <div class="field">
+            <label>Max retry attempts (1-10)</label>
+            <input v-model.number="config.retry_max_attempts" type="number" min="1" max="10" />
+          </div>
         </div>
 
         <h3>Video</h3>
@@ -155,7 +321,7 @@ onUnmounted(() => {
             <input v-model.number="config.engine.http_chunks_per_file" type="number" min="1" max="32" />
           </div>
           <div class="field">
-            <label>Speed limit (KB/s, 0 = unlimited)</label>
+            <label>Global speed limit (KB/s, 0 = unlimited)</label>
             <input v-model.number="config.engine.speed_limit_kbps" type="number" min="0" />
           </div>
           <div class="field">
@@ -181,7 +347,52 @@ onUnmounted(() => {
             </select>
           </div>
           <div class="field">
+            <label>Action</label>
+            <select v-model="config.sleep_module.action">
+              <option value="sleep">Sleep</option>
+              <option value="hibernate">Hibernate</option>
+              <option value="shutdown">Shut down</option>
+            </select>
+          </div>
+          <div class="field">
             <label class="check-label"><input type="checkbox" v-model="config.sleep_module.cancel_on_failure" /> Cancel on failure</label>
+          </div>
+          <div class="field">
+            <label class="check-label"><input type="checkbox" v-model="config.sleep_module.require_all_verified" /> Only run when every completed job is verified</label>
+          </div>
+        </div>
+
+        <h3>Profiles</h3>
+        <div class="row-actions">
+          <button
+            v-for="p in profiles"
+            :key="p.name"
+            type="button"
+            class="small"
+            :title="p.description"
+            @click="applyProfile(p.name)"
+          >
+            Apply {{ p.title || p.name }}
+          </button>
+        </div>
+        <div class="field">
+          <label>Import profile manifest (JSON or YAML)</label>
+          <div class="row-actions">
+            <input v-model="importName" placeholder="name (optional)" />
+            <button type="button" class="small" @click="importProfile">Import &amp; apply</button>
+            <button type="button" class="small" @click="exportProfile(false, 'json')">Export active JSON</button>
+            <button type="button" class="small" @click="exportProfile(false, 'yaml')">Export active YAML</button>
+            <button type="button" class="small" @click="exportProfile(true, 'json')">Export current config</button>
+          </div>
+          <textarea v-model="importText" rows="4" class="mono" spellcheck="false" placeholder='{"name":"my_profile","patch":{"engine":{"speed_limit_kbps":1024}}}'></textarea>
+        </div>
+        <div v-if="profileMsg" class="path-info">{{ profileMsg }}</div>
+        <div v-if="exportInfo" class="path-info">
+          <div><strong>Export:</strong> <span class="mono">{{ exportInfo.path }}</span></div>
+          <div class="mono dim">sha256: {{ exportInfo.sha256 }} ({{ exportInfo.bytes }} B)</div>
+          <div class="row-actions">
+            <button class="small" type="button" @click="store.openFolder(exportInfo.path)">Open Folder</button>
+            <button class="small" type="button" @click="store.copyPath(exportInfo.path)">Copy Path</button>
           </div>
         </div>
       </div>

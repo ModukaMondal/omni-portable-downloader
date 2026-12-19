@@ -19,15 +19,25 @@ Every file the application writes lives under `<portable_root>/data/`:
 
 | Path                       | Purpose                                              |
 |----------------------------|------------------------------------------------------|
-| `data/downloads/`          | Final downloaded media / HTTP files.                 |
-| `data/torrents/`           | Torrent payload + librqbit state.                    |
+| `data/downloads/`          | Default final media / HTTP / torrent output.         |
+| `data/torrents/`           | Default torrent output / backend scratch.            |
 | `data/logs/`               | Rotating logs (Rust + Python sidecar).               |
-| `data/tmp/`                | Scratch (chunk `.part` files, ffmpeg intermediate).  |
+| `data/tmp/`                | Scratch (chunk `.part` files, ffmpeg intermediate, `omni-staging/`). |
 | `data/webview/`            | WebView2 / WebKit local storage if it ever writes.   |
+| `data/journal/`            | Per-job atomic journals (`<job_id>.json`).           |
+| `data/quarantine/`         | Corrupt artifacts moved out of downloads after failed SHA-256 verification. |
+| `data/profiles/`           | Imported JSON/YAML config profiles.                  |
+| `data/locales/`            | `cache_locale_engine` language packs (`<code>.json`).|
+| `data/manifests/`          | Exported manifests and profile snapshots.            |
+| `data/diagnostics/`        | Redacted support-log exports and snapshots.          |
 | `config.json`              | User settings (atomic temp -> rename).               |
 | `queue.json`               | Persistent queue state (atomic temp -> rename).      |
 
 The data tree is created on first launch by `config.rs::ensure_data_tree`.
+`download_directory` defaults to `./data/downloads`; a user may point it at an
+absolute drive/mount path (`D:\Media`, `/mnt/storage/Videos`). Staging is then
+placed on the destination's volume when possible (same-mount atomic rename,
+cross-mount copy + fsync + rename), while all app state stays under `data/`.
 
 ## 3. Forbidden behaviors
 
@@ -47,7 +57,8 @@ The application **never**:
    `clean_shutdown()`.
 5. Force power-off or hibernate without a countdown.
 6. Phones home for telemetry or analytics. The only network traffic is the
-   download the user requested, plus librqbit DHT for torrents (when enabled).
+   download the user requested, plus DHT/tracker traffic from the bundled
+   rqbit/aria2c torrent backend when a torrent job runs and DHT is enabled.
 
 ## 4. Atomic file flushes
 
@@ -84,23 +95,28 @@ It performs the following, in order, idempotently:
 
 ## 6. Sleep module
 
-The sleep module (`sidecar.rs`) is:
+The sleep module (`power.rs`, `sidecar.rs`, `config.rs`) is:
 
 - **Default off** (`sleep_module.enabled = false`).
-- **45-second countdown** (`sleep_module.countdown_seconds`), cancellable via a
-  generation token (`NEXT_GENERATION` atomic). Arming a new countdown bumps the
-  generation, which invalidates any in-flight countdown task.
-- **Triggered on demand** - the user clicks *Arm 45s countdown* in the
-  Inspector panel. The trigger field (`on_queue_idle`) is reserved for future
-  use; the current implementation is manual-arm only.
-- **Atomic flush before suspend** - both `config.json` and `queue.json` are
-  flushed before the system suspend call.
-- **Stay-awake-on-failure** - if `suspend_system()` returns an error, the
+- **45-second default countdown** (`sleep_module.countdown_seconds`),
+  cancellable via a generation token (`NEXT_GENERATION` atomic). Arming a new
+  countdown bumps the generation, which invalidates any in-flight countdown
+  task.
+- **Triggers:** `after_complete`, `on_queue_idle`, or `manual`. Events are
+  routed through `ipc_sleep_module_on_event`; manual arming is also available
+  from the Inspector panel.
+- **Actions:** `sleep`, `hibernate`, or `shutdown` (`sleep_module.action`).
+  Windows uses `SetSuspendState` and the standard shutdown API; Linux walks
+  `systemctl` -> `loginctl` -> `/sys/power/state` -> `pm-*` -> `shutdown` /
+  `poweroff` without installing or enabling any units; macOS uses `pmset`.
+- **Verified gate:** when `sleep_module.require_all_verified` is true, a
+  power action is refused while any completed journal entry is unverified.
+- **Atomic flush before suspend** - `config.json`, `queue.json` and journals
+  are flushed before the power call.
+- **Stay-awake-on-failure** - if the OS power call returns an error, the
   module logs it and stays awake instead of retrying.
-- **Never force power-off** - the only OS calls are
-  `SetSuspendState(FALSE, FALSE, FALSE)` on Windows (sleep, not hibernate),
-  `systemctl suspend` on Linux, and `pmset sleepnow` on macOS. Power-off and
-  hibernate are never invoked.
+- **Never kills downloads** - the action only runs at the configured trigger
+  with an idle/completed queue and a cancellable grace countdown.
 
 ## 7. Runtime verification
 
@@ -124,10 +140,15 @@ single-file `<root>/bin/media_worker(.exe)` path remains a fallback).
 
 Both `build-portable.ps1` and `build-linux.sh`:
 
-1. Scaffold the full portable tree under `dist/OmniPortableDownloader-<ver>-<plat>/`.
-2. Copy the built Tauri binary into `<root>/bin/`; the PyInstaller-built
-   onedir `media_worker/` folder (`media_worker(.exe)` + `_internal/`) and the
-   bundled `ffmpeg`/`ffprobe` also land inside `<root>/bin/`.
+1. Scaffold the full portable tree under `dist/OmniPortableDownloader-<ver>-<plat>/`
+   including `data/{downloads,torrents,logs,tmp,webview,journal,quarantine,profiles,locales,manifests,diagnostics}`.
+2. Copy the built Tauri binary to the portable root; the PyInstaller-built
+   onedir `media_worker/` folder (`media_worker(.exe)` + `_internal/`), the
+   bundled `ffmpeg`/`ffprobe`, and the shipped `rqbit` torrent engine
+   (v9.1.0: `rqbit.exe` on Windows, `rqbit` on Linux) with its
+   `RQbit-LICENSE.txt` (Apache-2.0) land inside `<root>/bin/` (runtime
+   resolves `bin/` first, then `PATH`; a build with no torrent backend fails
+   rather than warning).
 3. Generate `version.json` with the version, platform, channel, author and
    license.
 4. Generate `checksums.sha256` with one `<sha256>  <relative-path>` line per

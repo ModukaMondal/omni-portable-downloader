@@ -51,6 +51,7 @@ futures-util = "0.3"
 sha2 = "0.10"
 hex = "0.4"
 tempfile = "3"
+serde_yaml = "0.9"
 
 # Config & paths
 dirs = "5"

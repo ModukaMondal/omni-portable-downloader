@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { useQueueStore } from "./stores/queue";
+import { useQueueStore, type SubmitOptions } from "./stores/queue";
 import UrlBar from "./components/UrlBar.vue";
 import QueueList from "./components/QueueList.vue";
 import TorrentPanel from "./components/TorrentPanel.vue";
 import Inspector from "./components/Inspector.vue";
+import HistoryPanel from "./components/HistoryPanel.vue";
+import DiagnosticsPanel from "./components/DiagnosticsPanel.vue";
+import UpdateLinkModal from "./components/UpdateLinkModal.vue";
 import Settings from "./components/Settings.vue";
 import AboutModal from "./components/AboutModal.vue";
 import FormatModal from "./components/FormatModal.vue";
@@ -14,23 +17,27 @@ import { normalizeUrl } from "./utils/url";
 // Developer by Moduka Mondal. MIT licensed.
 const store = useQueueStore();
 const url = ref("");
+const diagnosticsOpen = ref(false);
 
 const activeCount = computed(
-  () => store.items.filter((i) => ["queued", "running", "paused"].includes(i.state)).length,
+  () => store.items.filter((i) => ["queued", "running", "paused", "retrying"].includes(i.state)).length,
 );
 const errorCount = computed(() => store.items.filter((i) => i.state === "error").length);
 const doneCount = computed(() => store.items.filter((i) => i.state === "completed").length);
 
-function onSubmit(u: string) {
+function onSubmit(u: string, opts?: SubmitOptions) {
   const clean = normalizeUrl(u);
   if (!clean) return;
-  void store.submitFromUrl(clean);
+  void store.submitFromUrl(clean, opts);
 }
 
 function onKey(e: KeyboardEvent) {
   // Ctrl+V paste-and-go is handled by UrlBar; here we wire global shortcuts.
   if (e.key === "Escape") {
-    if (store.formatModal.open) store.formatModal.open = false;
+    if (store.updateLinkModal.open) store.closeUpdateLink();
+    else if (store.duplicatePrompt.open) store.cancelDuplicate();
+    else if (store.formatModal.open) store.formatModal.open = false;
+    else if (diagnosticsOpen.value) diagnosticsOpen.value = false;
     else if (store.settingsOpen) store.settingsOpen = false;
     else if (store.aboutOpen) store.aboutOpen = false;
   }
@@ -66,6 +73,7 @@ onUnmounted(() => {
       <div class="spacer" />
       <div class="credit">Developer by Moduka Mondal &middot; MIT</div>
       <div class="topbar-actions">
+        <button class="ghost" title="Engine diagnostics, logs and support export" @click="diagnosticsOpen = true">Diagnostics</button>
         <button class="ghost" title="Settings" @click="store.settingsOpen = true">Settings</button>
         <button class="ghost" title="About" @click="store.aboutOpen = true">About</button>
       </div>
@@ -79,6 +87,7 @@ onUnmounted(() => {
       <aside class="right">
         <TorrentPanel />
         <Inspector />
+        <HistoryPanel />
       </aside>
     </div>
 
@@ -95,11 +104,29 @@ onUnmounted(() => {
 
     <AboutModal v-if="store.aboutOpen" @close="store.aboutOpen = false" />
     <Settings v-if="store.settingsOpen" @close="store.settingsOpen = false" />
+    <DiagnosticsPanel v-if="diagnosticsOpen" @close="diagnosticsOpen = false" />
+    <UpdateLinkModal />
     <FormatModal
       v-if="store.formatModal.open"
       :url="store.formatModal.url"
       :route="store.formatModal.route!"
       @close="store.formatModal.open = false"
     />
+    <div v-if="store.duplicatePrompt.open" class="modal-backdrop" @click.self="store.cancelDuplicate()">
+      <div class="modal duplicate-modal">
+        <h2>Possible duplicate download</h2>
+        <p>
+          <strong>{{ store.duplicatePrompt.url }}</strong>
+        </p>
+        <div class="disclaimer">
+          {{ store.duplicatePrompt.reason || "Matching URL or SHA-256 already exists in the journal" }}
+          <span v-if="store.duplicatePrompt.jobId"> (job <span class="mono">{{ store.duplicatePrompt.jobId }}</span>)</span>.
+        </div>
+        <div class="actions">
+          <button class="primary" @click="store.confirmDuplicate()">Queue anyway</button>
+          <button @click="store.cancelDuplicate()">Cancel</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

@@ -1190,6 +1190,10 @@ def execute_download(req: Dict[str, Any]) -> Dict[str, Any]:
     normalize = bool(req.get("normalize_loudness", False))
     embed_thumb = bool(req.get("embed_thumbnail", True))
     no_playlist = bool(req.get("no_playlist", True))
+    try:
+        speed_limit_kbps = max(0, int(req.get("speed_limit_kbps") or 0))
+    except (TypeError, ValueError):
+        speed_limit_kbps = 0
 
     ffmpeg_path = _resolve_ffmpeg_path(req.get("ffmpeg_dir"))
     ffprobe_path = _resolve_ffprobe_path(req.get("ffmpeg_dir"), ffmpeg_path)
@@ -1402,6 +1406,9 @@ def execute_download(req: Dict[str, Any]) -> Dict[str, Any]:
                 ydl_opts["merge_output_format"] = container
             if ffmpeg_location:
                 ydl_opts["ffmpeg_location"] = ffmpeg_location
+            if speed_limit_kbps > 0:
+                # yt-dlp ratelimit is bytes/sec; the UI/config stores KB/s.
+                ydl_opts["ratelimit"] = speed_limit_kbps * 1024
 
             log(
                 f"attempt {idx + 1}/{len(candidates)} format={fmt!r} "

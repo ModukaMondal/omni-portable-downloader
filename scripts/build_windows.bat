@@ -129,7 +129,7 @@ if exist "%ROOT%\dist" (
 )
 mkdir "%OUT%" 2>nul
 mkdir "%BIN%" 2>nul
-for %%D in (downloads torrents logs tmp webview) do mkdir "%OUT%\data\%%D" 2>nul
+for %%D in (downloads torrents logs tmp webview journal quarantine profiles locales manifests diagnostics tmp\omni-staging) do mkdir "%OUT%\data\%%D" 2>nul
 
 REM --- 2. Build the Python media worker sidecar -------------------------------
 echo [2/6] Building media_worker.exe (PyInstaller)
@@ -193,6 +193,24 @@ if exist "%BIN%\ffmpeg.exe" (
         if errorlevel 1 echo WARNING: ffmpeg is missing encoder: %%C
     )
     del "%TEMP%\opd_encoders.txt" >nul 2>nul
+)
+
+REM --- 3b. Bundle torrent backends (rqbit / aria2c) into bin\ ---------------
+REM Runtime lookup checks <portable root>\bin first, then PATH. rqbit 9.1.0 is
+REM shipped in resources\bin and is REQUIRED: a build without a backend fails
+REM here instead of shipping a dist where every magnet/.torrent job reports
+REM NO_TORRENT_BACKEND.
+if exist "%FF_SRC%\rqbit.exe" copy /Y "%FF_SRC%\rqbit.exe" "%BIN%\rqbit.exe" >nul 2>nul
+if exist "%FF_SRC%\aria2c.exe" copy /Y "%FF_SRC%\aria2c.exe" "%BIN%\aria2c.exe" >nul 2>nul
+if exist "%FF_SRC%\RQbit-LICENSE.txt" copy /Y "%FF_SRC%\RQbit-LICENSE.txt" "%BIN%\RQbit-LICENSE.txt" >nul 2>nul
+if not exist "%BIN%\rqbit.exe" for %%P in (rqbit.exe) do if not "%%~$PATH:P"=="" copy /Y "%%~$PATH:P" "%BIN%\rqbit.exe" >nul 2>nul
+if not exist "%BIN%\aria2c.exe" for %%P in (aria2c.exe) do if not "%%~$PATH:P"=="" copy /Y "%%~$PATH:P" "%BIN%\aria2c.exe" >nul 2>nul
+if exist "%BIN%\rqbit.exe" echo Bundled rqbit.exe -^> %BIN%\rqbit.exe
+if exist "%BIN%\aria2c.exe" echo Bundled aria2c.exe -^> %BIN%\aria2c.exe
+if not exist "%BIN%\rqbit.exe" if not exist "%BIN%\aria2c.exe" (
+    echo ERROR: no torrent backend bundled - rqbit.exe from %FF_SRC%\ is required.
+    echo        Restore resources\bin\rqbit.exe in the source tree and re-run.
+    goto :fail
 )
 
 REM --- 4. Build the Vue frontend ---------------------------------------------

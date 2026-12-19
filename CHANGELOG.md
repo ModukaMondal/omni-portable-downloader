@@ -4,6 +4,160 @@ All notable changes to Omni Portable Downloader are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/) and uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-19 - feature, portability & reliability upgrade
+
+### Added
+
+- **Bundled torrent engine + resolution (`resources/bin`, `torrent.rs`, build
+  scripts):** ships **rqbit v9.1.0** (official GitHub release assets) —
+  `resources/bin/rqbit.exe` (Windows x86_64) and `resources/bin/rqbit`
+  (Linux amd64) with `RQbit-LICENSE.txt` (Apache-2.0). Build scripts copy the
+  engine + license into `<dist>/bin/` and **fail** if no backend is bundled.
+  `find_torrent_backend` resolves `<portable_root>/bin/rqbit(.exe)` or
+  `bin/aria2c(.exe)` first, then `PATH`; `build_backend_command` puts rqbit
+  global flags (`--disable-dht`, `--disable-dht-persistence`) before the
+  `download` subcommand and adds `--exit-on-finish --disable-http-api`;
+  `parse_progress_line` parses rqbit `↓` speed logs; `main.rs` logs the
+  resolved backend at startup (`[torrent] backend = rqbit (...)`).
+  `ipc_torrent_status` exposes `TorrentBackendStatus` (backend, path,
+  rqbit/aria2c availability, bundled dir, active/paused counts, DHT state);
+  raw backend/bin diagnostics live in Diagnostics → Torrent backend, not the
+  idle sidebar.
+- **Magnet normalization:** `normalize_torrent_source` supports v1 (`btih`),
+  v2 (`btmh`) and hybrid magnets, drops malformed/truncated `tr=` trackers
+  without failing the job, clips `dn`, requires a valid `xt`, passes
+  `http(s)` / `.torrent` through. `ipc_verify_magnet` exposes `MagnetInfo`.
+- **Torrent output paths:** `TorrentJob.output_path` persisted to the journal
+  and emitted on events; `ipc_torrent_resume` reloads `kind == "torrent"`
+  journals; pause/cancel persist and emit for restored jobs.
+- **Completed / history actions:** final `output_path` persisted for HTTP,
+  media and torrent jobs; **Open Folder** (`ipc_reveal_path`: Windows
+  `explorer.exe /select`, Linux D-Bus `FileManager1` with XDG and
+  custom-DE parent fallback) and **Copy Path** on every completed/history
+  card; new `HistoryPanel.vue` with filter, Open Folder, Copy Path, Forget,
+  verified/unverified chips and quarantine display; missing/moved files open
+  the nearest existing parent.
+- **Settings folder controls:** native **Browse** (`ipc_pick_folder`),
+  **Reset to Portable Default** (`ipc_reset_download_dir`), `ipc_paths_info`
+  (`PathsInfo` with resolved path, writability, mount/staging hint), relative
+  paths and external drives/mount points with same-mount staging for atomic
+  rename and cross-mount copy+fsync+rename.
+- **Reboot-safe task journal (`journal.rs`):** per-job atomic JSON under
+  `data/journal/<job_id>.json`; `ipc_journal_list`/`ipc_journal_get`/
+  `ipc_journal_clear`; restores paused/queued/retrying HTTP, media and
+  torrent jobs after restart.
+- **Retry with exponential backoff + HTTP classification (`http_dl.rs`):**
+  401/403/404/410 → `EXPIRED_LINK`, 429 → `RATE_LIMITED`, 5xx → `SERVER_ERROR`,
+  checksum mismatch → `CHECKSUM_MISMATCH`, link mismatch → `LINK_MISMATCH`,
+  pause → `PAUSED`, shutdown → resumable journal.
+- **Update Download Link:** `ipc_http_probe_link` (`LinkProbe`: size,
+  ETag/Last-Modified, range support, compatible, can_resume, reason,
+  error_code), `ipc_http_update_link` (resume / fresh / explicit overwrite),
+  `ipc_media_update_link` (rebuilds the full media request from the journal
+  so all formats/qualities/trim options are preserved), and
+  `UpdateLinkModal.vue` with mismatch disclosure and two-click overwrite
+  confirmation.
+- **Engine:** per-task + global speed limits (token bucket governor; media
+  worker maps KB/s to yt-dlp `ratelimit` bytes/sec), queue concurrency,
+  priority lanes (`high`/`normal`/`low`, `engine.default_priority`),
+  `ipc_find_duplicate` URL/hash warnings, post-download SHA-256 verification
+  + quarantine to `data/quarantine/`, one-click FFmpeg presets
+  (`ipc_ffmpeg_preset`), JSON/YAML config profiles
+  (`ipc_profiles_list`/`apply`/`import`/`export`), diagnostics snapshot with
+  live process tree, redacted support-log export, sandboxed temp cleanup,
+  extended sleep module (`sleep`/`hibernate`/`shutdown` actions,
+  `after_complete`/`on_queue_idle`/`manual` triggers, verified gate), and
+  locale cache engine (`ipc_locale_get/set/list` under `data/locales/`).
+- **Schemas:** `schemas/task-journal.schema.json`,
+  `schemas/config-paths.schema.json`, `schemas/link-rebind.schema.json`.
+- **Docs:** `BUGFIX_REPORT.md`, `E2E_TEST_MATRIX.md`; build scripts scaffold
+  the extended data tree (`journal`, `quarantine`, `profiles`, `locales`,
+  `manifests`, `diagnostics`, `tmp/omni-staging`).
+
+### Changed
+
+- `config.rs`: `#[serde(default)]` throughout; new fields `locale`,
+  `active_profile`, `duplicate_warning`, `retry_max_attempts`,
+  `post_download_verify`, `engine.default_priority`, `sleep_module.action`,
+  `sleep_module.require_all_verified`; shared `apply_config_patch`; extended
+  `ensure_data_tree`.
+- `errors.ts`: ordered mappings for the new backend codes (existing mappings
+  and tests unchanged).
+- `queue.ts`: full store upgrade — journal restore, priority/speed options,
+  duplicate prompt, update-link modal state, history, open folder / copy path,
+  locale, sleep event wiring.
+- `media_worker.py`: reads `speed_limit_kbps` and maps to yt-dlp `ratelimit`.
+- `config.example.json`, `README.md`, `PORTABILITY.md` updated for the new
+  fields/paths.
+- Build scripts create the new data directories and bundle rqbit 9.1.0 +
+  `RQbit-LICENSE.txt` into `bin/`, hard-failing if no torrent backend is
+  bundled, keeping all existing errorlevel, toolchain-preflight and onedir
+  checks.
+
+### Changed — release polish (idle sidebar, URL bar, sidebar scroll)
+
+- `TorrentPanel.vue`: removed always-visible `backend: none` / `rqbit missing` /
+  `aria2c missing` / `DHT` / `active` status pills and the idle red
+  `NO_TORRENT_BACKEND` card + `Open bin folder`; idle panel now shows only a
+  subtle empty hint (and a count chip when active/paused jobs exist). The
+  backend diagnostic appears in the sidebar only after the operator queues a
+  torrent/magnet and no backend resolves.
+- `DiagnosticsPanel.vue`: new **Torrent backend** section (backend, path,
+  rqbit/aria2c readiness, search path, active/paused counts, DHT,
+  `Open bin folder`, missing-backend guidance) via `ipc_torrent_status`.
+- `UrlBar.vue`: Expected SHA-256 collapsed behind a compact `SHA-256` toggle;
+  paste-and-go honours a set hash; input row only renders when expanded or
+  invalid.
+- `styles.css`: explicit grid row `minmax(0, 1fr)`, `.main`/`.right`
+  min-height 0, right rail `overflow-y: auto`, `overscroll-behavior: contain`,
+  `scrollbar-gutter: stable`, bottom padding and `@media (max-height: 760px)`
+  compaction so bottom controls are never clipped at 1366×768 or narrower.
+- `run_all_tests.py`: `release_polish_idle_sidebar_scroll` updated — the
+  sidebar must render the neutral `.torrent-hint` after a failed attempt and
+  must not contain `status.bundled_dir`, `status.backend_path`,
+  `Open bin folder` or `.torrent-nodiag`; `bundled_torrent_backend_binaries`
+  added (total 42).
+
+### Fixed - zero-warning release build + bundled torrent engine
+
+- **Zero rustc warnings:** fixed all 9 warnings from
+  `cargo build --release --features custom-protocol` without blanket
+  `#[allow(dead_code)]`: `router.rs` `resolve_media_output` now
+  `#[cfg(test)]`; `http_dl.rs` dead `RunCtx::job_started` field removed and
+  orphaned `quarantine_artifact` removed (with unused `quarantine_file`
+  import); `journal.rs` orphaned `write_sidecar` removed (unused
+  `write_atomic_bytes` import); `reveal.rs` `file_uri` and `linux_candidates`
+  gated `#[cfg(any(target_os = "linux", test))]`; `integrity.rs`
+  `magnet_matches` wired into `governor.rs::find_duplicate`; `diagnostics.rs`
+  `parse_proc_stat` gated `#[cfg(any(target_os = "linux", test))]`;
+  `locale.rs` `invalidate` now called by `put()`.
+  `RUSTFLAGS="-D warnings"` release build + test: 0 warnings, 77 passed
+  (1 ignored live E2E run explicitly and passing).
+- **rqbit 9.1.0 runtime fixes:** global `--disable-dht` is emitted before the
+  `download` subcommand (after it rqbit exits 2), plus `--exit-on-finish`,
+  `--disable-http-api`, `--disable-dht-persistence`; progress parser handles
+  rqbit Unicode-arrow log lines; `build_backend_command` is pure and
+  unit-tested.
+- **Live E2E:** `live_magnet_download_uses_bundled_rqbit` (ignored) downloads
+  `seed.bin` (524,288 B, SHA-256 `f931573f…5ca14`) from a loopback tracker
+  seeder with bundled `rqbit.exe`; magnet normalization drops truncated `tr=`
+  and keeps the valid one; rqbit exits 0.
+- **Built-exe proof:** `build_windows.bat` produces
+  `dist/OmniPortableDownloader-2.0.0-win-x64/bin/rqbit.exe` +
+  `RQbit-LICENSE.txt`; launching the built exe logs
+  `[torrent] backend = rqbit (...\bin\rqbit.exe)`; removing `bin\rqbit.exe`
+  logs the no-backend warning naming `bin\` and `PATH`.
+- **Third-party notice:** rqbit v9.1.0, Copyright 2021 Igor Katson,
+  Apache-2.0 — https://github.com/ikatson/rqbit (license text shipped as
+  `resources/bin/RQbit-LICENSE.txt` and copied to `<dist>/bin/`).
+
+### Notes
+
+- Linux binary and Linux runtime paths (D-Bus reveal, power actions, folder
+  picker, live torrent download with the bundled rqbit ELF) were not executed
+  on this Windows-only build host; the Linux build script path is
+  syntax/token verified. See `E2E_TEST_MATRIX.md`.
+
 ## [Unreleased] - source hotfix
 
 ### Changed — AV false-positive hardening + toolchain preflight

@@ -32,7 +32,7 @@ foreach ($tool in @("cargo", "rustc")) {
 }
 if (Test-Path (Join-Path $Root "dist")) { Remove-Item (Join-Path $Root "dist") -Recurse -Force }
 New-Item $Bin -ItemType Directory -Force | Out-Null
-foreach ($d in @("downloads","torrents","logs","tmp","webview")) {
+foreach ($d in @("downloads","torrents","logs","tmp","webview","journal","quarantine","profiles","locales","manifests","diagnostics","tmp/omni-staging")) {
     New-Item (Join-Path $Out "data/$d") -ItemType Directory -Force | Out-Null
 }
 
@@ -61,6 +61,23 @@ if (-not (Test-Path $FfmpegResolver)) { throw "scripts/resolve_ffmpeg.ps1 is mis
 if ($LASTEXITCODE -ne 0) { throw "ffmpeg/ffprobe bundling failed" }
 foreach ($name in @("ffmpeg.exe","ffprobe.exe")) {
     if (-not (Test-Path (Join-Path $Bin $name))) { throw "$name setup failed." }
+}
+
+# Torrent backends: bundle rqbit.exe / aria2c.exe into bin\ when present in
+# resources\bin or on PATH. Runtime resolves bin\ first, then PATH. rqbit
+# 9.1.0 ships in resources\bin and is REQUIRED: without a backend the build
+# fails here instead of producing a dist with NO_TORRENT_BACKEND jobs.
+$ResBin = Join-Path $Root "apps/desktop-ui/src-tauri/resources/bin"
+foreach ($name in @("rqbit.exe","aria2c.exe","RQbit-LICENSE.txt")) {
+    if (Test-Path (Join-Path $ResBin $name)) {
+        Copy-Item (Join-Path $ResBin $name) (Join-Path $Bin $name) -Force
+    } elseif ($name -ne "RQbit-LICENSE.txt" -and (Get-Command $name -ErrorAction SilentlyContinue)) {
+        Copy-Item (Get-Command $name).Source (Join-Path $Bin $name) -Force
+    }
+    if (Test-Path (Join-Path $Bin $name)) { Write-Host "Bundled $name -> $Bin" }
+}
+if (-not (Test-Path (Join-Path $Bin "rqbit.exe")) -and -not (Test-Path (Join-Path $Bin "aria2c.exe"))) {
+    throw "no torrent backend bundled - expected rqbit.exe in resources\bin, bin\, or on PATH."
 }
 
 Push-Location $Ui

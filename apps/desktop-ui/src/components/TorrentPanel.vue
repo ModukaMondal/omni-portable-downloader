@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { friendlyError } from "../utils/errors";
+import { useQueueStore } from "../stores/queue";
 
 interface TorrentJob {
   id: string;
@@ -14,9 +15,23 @@ interface TorrentJob {
   total_bytes: number;
   downloaded_bytes: number;
   message: string | null;
+  output_path?: string | null;
 }
 
+interface TorrentBackendStatus {
+  backend: string | null;
+  backend_path: string | null;
+  rqbit_available: boolean;
+  aria2c_available: boolean;
+  bundled_dir: string;
+  active_count: number;
+  paused_count: number;
+  dht_enabled: boolean;
+}
+
+const store = useQueueStore();
 const jobs = ref<TorrentJob[]>([]);
+const status = ref<TorrentBackendStatus | null>(null);
 const loadError = ref<string | null>(null);
 const actionError = ref<string | null>(null);
 let timer: number | null = null;
@@ -28,6 +43,11 @@ async function refresh() {
   } catch (e) {
     jobs.value = [];
     loadError.value = friendlyError(e);
+  }
+  try {
+    status.value = await invoke<TorrentBackendStatus>("ipc_torrent_status");
+  } catch {
+    status.value = null;
   }
 }
 
@@ -54,6 +74,20 @@ function pct(j: TorrentJob): number {
   return Math.min(100, Math.max(0, p * 100));
 }
 
+// Idle sidebar stays clean: backend readiness / bin paths live in Diagnostics.
+// The inline NO_TORRENT_BACKEND card only appears after the operator actually
+// queued a torrent or magnet (store item on the torrent route).
+const torrentAttempted = computed(() =>
+  store.items.some((i) => i.route === "torrent_or_magnet"),
+);
+const torrentCount = computed(() => {
+  if (status.value) return (status.value.active_count || 0) + (status.value.paused_count || 0);
+  return jobs.value.length;
+});
+const showBackendDiagnostic = computed(
+  () => torrentAttempted.value && !!status.value && !status.value.backend,
+);
+
 onMounted(() => {
   void refresh();
   timer = window.setInterval(() => void refresh(), 2000);
@@ -71,14 +105,19 @@ onUnmounted(() => {
   <div class="panel torrent-panel">
     <div class="panel-head">
       <h3>Torrents</h3>
-      <span class="count-chip">{{ jobs.length }}</span>
+      <span v-if="torrentCount > 0" class="count-chip">{{ torrentCount }}</span>
+    </div>
+
+    <div v-if="showBackendDiagnostic && status" class="torrent-hint dim">
+      Torrent backend unavailable &mdash; search path and binaries are listed in Diagnostics
+      &rarr; Torrent backend.
     </div>
 
     <div v-if="loadError" class="inline-error">{{ loadError }}</div>
     <div v-if="actionError" class="inline-error">{{ actionError }}</div>
 
-    <div v-if="jobs.length === 0" class="empty-inline">
-      No active torrents yet. Paste a magnet or .torrent link above.
+    <div v-if="jobs.length === 0 && !showBackendDiagnostic" class="empty-inline">
+      No active torrents. Paste a magnet or .torrent link above.
     </div>
 
     <div v-for="j in jobs" :key="j.id" class="torrent-item">
@@ -95,6 +134,9 @@ onUnmounted(() => {
         <span>&uarr; {{ fmtBytes(j.up_speed) }}/s</span>
       </div>
       <div v-if="j.message" class="torrent-msg">{{ j.message }}</div>
+      <div v-if="j.output_path" class="out-path" :title="j.output_path">
+        <span class="mono">{{ j.output_path }}</span>
+      </div>
       <div class="row-actions">
         <button v-if="j.state === 'running'" @click="act('pause', j.id)">Pause</button>
         <button v-else-if="j.state === 'paused'" @click="act('resume', j.id)">Resume</button>
@@ -104,6 +146,20 @@ onUnmounted(() => {
           @click="act('cancel', j.id)"
         >
           Cancel
+        </button>
+        <button
+          v-if="j.state === 'completed' && j.output_path"
+          class="small"
+          @click="store.openFolder(j.output_path)"
+        >
+          Open Folder
+        </button>
+        <button
+          v-if="j.state === 'completed' && j.output_path"
+          class="small"
+          @click="store.copyPath(j.output_path)"
+        >
+          Copy Path
         </button>
       </div>
     </div>
