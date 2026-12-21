@@ -59,7 +59,10 @@ Paste any of these into the URL bar and Omni figures out what to do:
 - **Video / social platform URLs** - extracted with yt-dlp via the bundled
   Python sidecar (`bin/media_worker/media_worker(.exe)` onedir bundle), then
   muxed with the bundled `ffmpeg`. Hundreds of sites are supported out of the
-  box.
+  box. YouTube `nsig`/player challenges are solved locally by `yt-dlp-ejs` in
+  the bundled **QuickJS-ng v0.18.0** runtime (`bin/qjs.exe` on Windows,
+  `bin/qjs` on Linux) - no Node/Deno/Bun install is required; a runtime already
+  on `PATH` is used as an automatic fallback when present.
 - **Direct HTTP/HTTPS file links** - `.zip`, `.rar`, `.7z`, `.iso`, `.exe`,
   `.msi`, `.dmg`, `.deb`, `.rpm`, `.appimage`, `.apk`, `.pdf`, `.bin`, etc.
   Multi-chunk range requests with resumable `.part` segments and SHA-256
@@ -86,7 +89,10 @@ Paste any of these into the URL bar and Omni figures out what to do:
 - **Trim:** start/end time in `HH:MM:SS` or seconds - applied via ffmpeg at
   merge time.
 - **Containers:** `MP4`, `MKV`, `WEBM`, `MOV`, `AVI` - real progress and real
-  error reporting. Omni never reports fake success.
+  error reporting. Omni never reports fake success. `AVI` is never requested
+  from a site: the remote stream is staged as `MKV`, verified, then transcoded
+  locally by the bundled FFmpeg (`Transcoded via FFmpeg` badge) with an atomic
+  `.avi.part` rename; a missing FFmpeg fails fast with `NO_FFMPEG`.
 
 ### Audio quality, bitrate & format control
 
@@ -113,6 +119,13 @@ Paste any of these into the URL bar and Omni figures out what to do:
   ETag/Last-Modified, range support; explicit fresh vs overwrite confirmation
   on mismatch). The same Update Link flow re-runs media jobs with every
   format/quality option preserved and validates replacement magnets.
+- **Retry and format-failure transparency:** media transient failures retry
+  up to 3 times (2 s / 5 s backoff) with a visible `Retry #n in Xs` chip and
+  countdown, then keep an `Attempts: N` chip on the card. Format failures
+  (`NO_FORMAT`, `TRANSCODE_FAILED`, `NO_FFMPEG`, `NO_AUDIO`) are distinct from
+  network errors and offer a one-click fallback (`Download MP4 instead` /
+  `Download MKV instead`, or an audio `MP3`/`M4A` switch) that re-runs the same
+  job with the alternate format.
 - **Completed & history cards** record the final `output_path`, with
   **Open Folder** (Explorer `explorer.exe /select`, Linux DBus/XDG reveal and
   custom-desktop parent fallback), **Copy Path**, and a History panel.
@@ -248,6 +261,20 @@ omni-portable-downloader/
   for Win10).
 - On Linux: `webkit2gtk-4.1`, `libssl-dev`, `librsvg2-dev`, and the usual Tauri
   Linux prerequisites.
+
+### Bundled runtime components
+
+- **QuickJS-ng v0.18.0** - `resources/bin/qjs.exe` (Windows PE),
+  `resources/bin/qjs` (Linux ELF) and `QuickJS-LICENSE.txt` (MIT). Solves
+  YouTube `nsig`/player challenges through `yt-dlp-ejs>=0.9.0` with no system
+  JS runtime. Build scripts copy `qjs(.exe)` + license into `bin/` and fail if
+  `qjs` is missing; `node`/`deno`/`bun` on `PATH` remain automatic fallbacks.
+- **rqbit v9.1.0** - `resources/bin/rqbit.exe` (Windows PE),
+  `resources/bin/rqbit` (Linux ELF) and `RQbit-LICENSE.txt` (Apache-2.0),
+  copied into `bin/`; the build fails if no torrent backend is bundled.
+- **yt-dlp + yt-dlp-ejs** - frozen into the PyInstaller onedir worker
+  (`bin/media_worker/media_worker(.exe)` + `_internal/`).
+- **FFmpeg / FFprobe** - discovered locally and bundled into `bin/`.
 
 ### Windows (PowerShell)
 
